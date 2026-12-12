@@ -9,8 +9,10 @@ import {
   type BollingerResult,
   type Candle,
   type CdpLevels,
+  type FvgZone,
   type KdResult,
   type MacdResult,
+  type ObZone,
   type VmcResult,
 } from "../lib/market";
 
@@ -35,6 +37,41 @@ export interface MaFlags {
   ma20: boolean;
 }
 
+export interface FvgBox extends FvgZone {
+  /** True while the forming (third) candle has not closed yet. */
+  provisional: boolean;
+}
+
+export interface ObBox extends ObZone {
+  /** True while the displacement candle has not closed yet. */
+  provisional: boolean;
+}
+
+export type DashboardPos = "tr" | "tl" | "br" | "bl";
+
+export interface DashboardData {
+  bullFvg: number;
+  bearFvg: number;
+  bullOb: number;
+  bearOb: number;
+  total: number;
+  position: DashboardPos;
+}
+
+export interface FlowData {
+  buy: (number | null)[];
+  sell: (number | null)[];
+  delta: (number | null)[];
+  cvd: (number | null)[];
+}
+
+export interface BigOrderMark {
+  idx: number; // candle index
+  price: number;
+  vol: number;
+  dir: number; // tick-rule direction: 1 buy, -1 sell, 0 neutral
+}
+
 export interface IndicatorData {
   bollinger: BollingerResult | null;
   cdp: (CdpLevels | null)[] | null;
@@ -42,6 +79,11 @@ export interface IndicatorData {
   kd: KdResult | null;
   macd: MacdResult | null;
   rsi: (number | null)[] | null;
+  fvg: FvgBox[] | null;
+  ob: ObBox[] | null;
+  dashboard: DashboardData | null;
+  flow: FlowData | null;
+  bigOrders: BigOrderMark[] | null;
   /** True while the last visible candle is still forming (replay mid-day). */
   formingLast: boolean;
 }
@@ -63,7 +105,7 @@ interface Size {
   h: number;
 }
 
-type SubKey = "kd" | "macd" | "rsi";
+type SubKey = "delta" | "kd" | "macd" | "rsi";
 
 export function Chart({
   candles,
@@ -80,6 +122,7 @@ export function Chart({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState<Size>({ w: 0, h: 0 });
   const [visibleCount, setVisibleCount] = useState(initialVisible);
+  const [dashCollapsed, setDashCollapsed] = useState(false);
   const [startIdx, setStartIdx] = useState(0);
   const [crossY, setCrossY] = useState<number | null>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
@@ -91,6 +134,7 @@ export function Chart({
   const maxStart = Math.max(0, total - visibleCount);
 
   const subKeys: SubKey[] = [];
+  if (indicators.flow) subKeys.push("delta");
   if (indicators.kd) subKeys.push("kd");
   if (indicators.macd) subKeys.push("macd");
   if (indicators.rsi) subKeys.push("rsi");
@@ -181,6 +225,24 @@ export function Chart({
       if (cd) {
         if (cd.ah > hi) hi = cd.ah;
         if (cd.al < lo) lo = cd.al;
+      }
+    }
+    // FVG zones overlapping the visible window join the price range so a
+    // zone price moved away from is not clipped off-screen.
+    if (indicators.fvg) {
+      for (const z of indicators.fvg) {
+        const zEnd = z.filledIdx ?? z.expiredIdx ?? total - 1;
+        if (z.startIdx >= end || zEnd < startIdx) continue;
+        if (z.top > hi) hi = z.top;
+        if (z.bottom < lo) lo = z.bottom;
+      }
+    }
+    if (indicators.ob) {
+      for (const z of indicators.ob) {
+        const zEnd = z.filledIdx ?? z.expiredIdx ?? total - 1;
+        if (z.startIdx >= end || zEnd < startIdx) continue;
+        if (z.top > hi) hi = z.top;
+        if (z.bottom < lo) lo = z.bottom;
       }
     }
     if (!isFinite(lo) || !isFinite(hi)) return;
@@ -294,6 +356,84 @@ export function Chart({
       ctx.closePath();
       ctx.fillStyle = "rgba(76, 195, 255, 0.07)";
       ctx.fill();
+    }
+
+    // FVG zones (under candles): blue bullish / orange bearish so they
+    // never read as Taiwan up/down colors. A zone runs from its middle
+    // candle to its full-fill candle, or to the right edge while unfilled.
+    // Partially filled zones fade with a dashed border; a zone whose third
+    // candle is still forming is provisional (dashed, translucent).
+    if (indicators.fvg) {
+      ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
+      for (const z of indicators.fvg) {
+        const zEnd = z.filledIdx ?? z.expiredIdx ?? total - 1;
+        if (z.startIdx >= end || zEnd < startIdx) continue;
+        const x0 = Math.max(0, (z.startIdx - startIdx) * slot);
+        const x1 = Math.min(plotW, (Math.min(zEnd, end - 1) - startIdx + 1) * slot);
+        if (x1 <= x0) continue;
+        const yTop = yOf(z.top);
+        const yBot = yOf(z.bottom);
+        const bull = z.dir === "bull";
+        const partial = z.touchIdx != null && z.filledIdx == null;
+        const baseFill = bull ? "76,195,255" : "255,159,67";
+        const fillA = z.filledIdx != null ? 0.04 : partial ? 0.06 : 0.13;
+        ctx.globalAlpha = z.provisional ? 0.6 : 1;
+        ctx.fillStyle = `rgba(${baseFill},${fillA})`;
+        ctx.fillRect(x0, yTop, x1 - x0, Math.max(1, yBot - yTop));
+        ctx.strokeStyle = `rgba(${baseFill},${z.filledIdx != null ? 0.35 : 0.8})`;
+        if (partial || z.provisional) ctx.setLineDash([4, 3]);
+        ctx.strokeRect(x0 + 0.5, yTop + 0.5, x1 - x0 - 1, Math.max(1, yBot - yTop) - 1);
+        ctx.setLineDash([]);
+        if (x1 - x0 > 52) {
+          ctx.fillStyle = `rgba(${baseFill},0.95)`;
+          ctx.textAlign = "left";
+          const label = `${bull ? "Bull" : "Bear"} FVG ${Math.round(z.size)}`;
+          const ly = yTop > 12 ? yTop - 5 : yBot + 11;
+          ctx.fillText(label, x0 + 3, ly);
+        }
+        ctx.globalAlpha = 1;
+      }
+      ctx.font = "11px ui-monospace, SFMono-Regular, Consolas, monospace";
+    }
+
+    // Order Blocks (under candles, after FVG): visually distinct from FVG —
+    // a THICK solid border with a much lighter fill, versus FVG's soft fill
+    // and thin border. Same blue/orange direction colors. A mitigated block
+    // fades like a filled FVG; a provisional one (displacement candle still
+    // forming) is dashed and translucent.
+    if (indicators.ob) {
+      ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
+      for (const z of indicators.ob) {
+        const zEnd = z.filledIdx ?? z.expiredIdx ?? total - 1;
+        if (z.startIdx >= end || zEnd < startIdx) continue;
+        const x0 = Math.max(0, (z.startIdx - startIdx) * slot);
+        const x1 = Math.min(plotW, (Math.min(zEnd, end - 1) - startIdx + 1) * slot);
+        if (x1 <= x0) continue;
+        const yTop = yOf(z.top);
+        const yBot = yOf(z.bottom);
+        const bull = z.dir === "bull";
+        const partial = z.touchIdx != null && z.filledIdx == null;
+        const baseFill = bull ? "76,195,255" : "255,159,67";
+        const fillA = z.filledIdx != null ? 0.03 : partial ? 0.05 : 0.07;
+        ctx.globalAlpha = z.provisional ? 0.6 : 1;
+        ctx.fillStyle = `rgba(${baseFill},${fillA})`;
+        ctx.fillRect(x0, yTop, x1 - x0, Math.max(1, yBot - yTop));
+        ctx.strokeStyle = `rgba(${baseFill},${z.filledIdx != null ? 0.4 : 0.95})`;
+        ctx.lineWidth = 2.5;
+        if (partial || z.provisional) ctx.setLineDash([5, 3]);
+        ctx.strokeRect(x0 + 1, yTop + 1, x1 - x0 - 2, Math.max(1, yBot - yTop) - 2);
+        ctx.setLineDash([]);
+        ctx.lineWidth = 1;
+        if (x1 - x0 > 52) {
+          ctx.fillStyle = `rgba(${baseFill},0.95)`;
+          ctx.textAlign = "left";
+          const label = `${bull ? "Bull" : "Bear"} OB`;
+          const ly = yTop > 12 ? yTop - 5 : yBot + 11;
+          ctx.fillText(label, x0 + 3, ly);
+        }
+        ctx.globalAlpha = 1;
+      }
+      ctx.font = "11px ui-monospace, SFMono-Regular, Consolas, monospace";
     }
 
     // VuManChu range-filter band fill.
@@ -455,6 +595,25 @@ export function Chart({
       drawSeries(series, yOf, MA_COLORS[sIdx] ?? "#fff");
     });
 
+    // Big-order marks (tick-rule direction): dots at the trade price,
+    // red = estimated buyer-initiated, green = seller-initiated, sized
+    // by volume. Only ticks at or before the replay cursor are passed in.
+    if (indicators.bigOrders) {
+      for (const o of indicators.bigOrders) {
+        if (o.idx < startIdx || o.idx >= end) continue;
+        const r = Math.max(2, Math.min(7, 1.2 + Math.sqrt(o.vol) * 0.5));
+        ctx.beginPath();
+        ctx.arc(xOf(o.idx), yOf(o.price), r, 0, Math.PI * 2);
+        ctx.fillStyle =
+          o.dir > 0
+            ? "rgba(232,69,44,0.75)"
+            : o.dir < 0
+              ? "rgba(31,170,107,0.75)"
+              : "rgba(139,152,169,0.75)";
+        ctx.fill();
+      }
+    }
+
     // Live price line.
     if (lastPrice != null && lastPrice >= lo && lastPrice <= hi) {
       const y = yOf(lastPrice);
@@ -488,7 +647,74 @@ export function Chart({
       ctx.lineTo(plotW, top + h);
       ctx.stroke();
 
-      if (key === "kd" && indicators.kd) {
+      if (key === "delta" && indicators.flow) {
+        const f = indicators.flow;
+        let maxAbs = 0;
+        let cLo = Infinity;
+        let cHi = -Infinity;
+        for (let i = startIdx; i < end; i++) {
+          const d = f.delta[i];
+          if (d != null && Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
+          const c = f.cvd[i];
+          if (c != null) {
+            if (c < cLo) cLo = c;
+            if (c > cHi) cHi = c;
+          }
+        }
+        ctx.fillStyle = AXIS_TEXT;
+        ctx.textAlign = "left";
+        if (maxAbs > 0) {
+          const midY = top + h / 2;
+          const yBar = (v: number) => midY - (v / maxAbs) * (h / 2 - 6);
+          ctx.strokeStyle = GRID;
+          ctx.beginPath();
+          ctx.moveTo(0, midY);
+          ctx.lineTo(plotW, midY);
+          ctx.stroke();
+          // Delta bars: positive red, negative green (Taiwan convention).
+          for (let i = startIdx; i < end; i++) {
+            const d = f.delta[i];
+            if (d == null || d === 0) continue;
+            ctx.fillStyle = d > 0 ? UP : DOWN;
+            ctx.globalAlpha = 0.8;
+            const y0 = yBar(0);
+            const y1 = yBar(d);
+            ctx.fillRect(
+              xOf(i) - bodyW / 2,
+              Math.min(y0, y1),
+              bodyW,
+              Math.max(1, Math.abs(y1 - y0)),
+            );
+            ctx.globalAlpha = 1;
+          }
+          // CVD line on its own scale (cumulative delta, amber).
+          if (isFinite(cLo) && isFinite(cHi)) {
+            if (cHi === cLo) {
+              cHi += 1;
+              cLo -= 1;
+            }
+            const padC = (cHi - cLo) * 0.08;
+            const hiC = cHi + padC;
+            const loC = cLo - padC;
+            const yCvd = (v: number) => top + h - ((v - loC) / (hiC - loC)) * h;
+            drawSeries(f.cvd, yCvd, "#f0b90b", 1.5);
+          }
+          ctx.fillText(`Δ ${Math.round(maxAbs).toLocaleString("en-US")}`, plotW + 6, top + 6);
+          const fd = f.delta[focusIdx];
+          const fb = f.buy[focusIdx];
+          const fs = f.sell[focusIdx];
+          const fc = f.cvd[focusIdx];
+          const sgn = (v: number | null | undefined) =>
+            v == null ? "—" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString("en-US");
+          ctx.fillText(
+            `訂單流Δ ${sgn(fd)}  買 ${fb != null ? Math.round(fb).toLocaleString("en-US") : "—"}  賣 ${fs != null ? Math.round(fs).toLocaleString("en-US") : "—"}  CVD ${sgn(fc)}（tick rule 估算）`,
+            4,
+            top + 7,
+          );
+        } else {
+          ctx.fillText("訂單流Δ：此刻度無 tick 估算資料", 4, top + 7);
+        }
+      } else if (key === "kd" && indicators.kd) {
         const yMap = (v: number) => top + h - (Math.max(0, Math.min(100, v)) / 100) * h;
         ctx.strokeStyle = GRID;
         ctx.setLineDash([3, 4]);
@@ -755,6 +981,55 @@ export function Chart({
       >
         重置檢視
       </button>
+      {indicators.dashboard && (
+        <div
+          className={`absolute z-10 rounded border border-[var(--border)] bg-[var(--surface)]/90 font-[ui-monospace,SFMono-Regular,Consolas,monospace] text-[11px] leading-relaxed text-[var(--text)] backdrop-blur-sm ${
+            indicators.dashboard.position === "tr"
+              ? "right-2 top-11"
+              : indicators.dashboard.position === "tl"
+                ? "left-2 top-2"
+                : indicators.dashboard.position === "br"
+                  ? "bottom-8 right-2"
+                  : "bottom-8 left-2"
+          }`}
+          aria-label="FVG 與 Order Block 儀表板"
+        >
+          <button
+            type="button"
+            aria-expanded={!dashCollapsed}
+            aria-label="收合或展開儀表板"
+            onClick={() => setDashCollapsed((v) => !v)}
+            className="flex w-full items-center justify-between gap-3 px-2 py-1 font-semibold"
+          >
+            <span>未回補區間</span>
+            <span className="text-[var(--dim)]">{dashCollapsed ? "▸" : "▾"}</span>
+          </button>
+          {!dashCollapsed && (
+            <div className="px-2 pb-1.5">
+              <div className="flex justify-between gap-4">
+                <span className="text-[#4cc3ff]">Bull FVG</span>
+                <span>{indicators.dashboard.bullFvg}</span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-[#ff9f43]">Bear FVG</span>
+                <span>{indicators.dashboard.bearFvg}</span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-[#4cc3ff]">Bull OB</span>
+                <span>{indicators.dashboard.bullOb}</span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-[#ff9f43]">Bear OB</span>
+                <span>{indicators.dashboard.bearOb}</span>
+              </div>
+              <div className="mt-0.5 flex justify-between gap-4 border-t border-[var(--border)] pt-0.5 font-semibold">
+                <span>總數</span>
+                <span>{indicators.dashboard.total}</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

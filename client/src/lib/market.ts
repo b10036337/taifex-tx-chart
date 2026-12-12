@@ -465,6 +465,415 @@ export function sessionOHLC(
   return { open, high, low, close };
 }
 
+// ---------------------------------------------------------------------------
+// Order flow — TICK RULE ESTIMATES ONLY. The source ticks carry trade time,
+// price and volume only: no bid/ask quotes and no order book, so the true
+// aggressor side is unknowable. The classic tick rule estimates it: an
+// uptick (price above the previous tick) counts as buyer-initiated, a
+// downtick as seller-initiated, a zero tick keeps the previous direction,
+// and the day's first tick is neutral (volume split evenly). Every UI
+// surface built on these numbers must label them as estimates.
+// ---------------------------------------------------------------------------
+
+export interface TickSides {
+  buy: Float64Array; // estimated buyer-initiated contracts per tick
+  sell: Float64Array; // estimated seller-initiated contracts per tick
+  dir: Int8Array; // 1 buy, -1 sell, 0 neutral (only before any directional tick)
+}
+
+/** Tick-rule side classification for a whole day, computed once per day. */
+export function tickRuleSides(ticks: TickData): TickSides {
+  const buy = new Float64Array(ticks.count);
+  const sell = new Float64Array(ticks.count);
+  const dir = new Int8Array(ticks.count);
+  let d = 0;
+  for (let i = 0; i < ticks.count; i++) {
+    const price = ticks.price[i] ?? 0;
+    if (i > 0) {
+      const prev = ticks.price[i - 1] ?? price;
+      if (price > prev) d = 1;
+      else if (price < prev) d = -1;
+    }
+    dir[i] = d;
+    const v = ticks.vol[i] ?? 0;
+    if (d > 0) buy[i] = v;
+    else if (d < 0) sell[i] = v;
+    else {
+      buy[i] = v / 2;
+      sell[i] = v / 2;
+    }
+  }
+  return { buy, sell, dir };
+}
+
+/**
+ * Incremental per-candle order-flow accumulator. `buy`/`sell` stay aligned
+ * with aggregateIntraday(ticks, upto, tf, mode) for the same arguments, so
+ * replay advances tick by tick without rescanning the day; asking for a
+ * smaller `upto` than already reached restarts the accumulation.
+ */
+export interface OrderFlowState {
+  upto: number;
+  buy: number[];
+  sell: number[];
+  curBucket: number;
+}
+
+export function newOrderFlowState(): OrderFlowState {
+  return { upto: 0, buy: [], sell: [], curBucket: NaN };
+}
+
+export function advanceOrderFlow(
+  state: OrderFlowState,
+  ticks: TickData,
+  sides: TickSides,
+  upto: number,
+  tf: Timeframe,
+  mode: SessionMode,
+): void {
+  const n = Math.min(upto, ticks.count);
+  if (n < state.upto) {
+    state.upto = 0;
+    state.buy = [];
+    state.sell = [];
+    state.curBucket = NaN;
+  }
+  for (let i = state.upto; i < n; i++) {
+    const s = ticks.sec[i] ?? 0;
+    if (mode === "day" && s < DAY_START) continue;
+    const bucket = tf === "D" ? 0 : bucketStart(s, tf);
+    if (bucket !== state.curBucket) {
+      state.curBucket = bucket;
+      state.buy.push(0);
+      state.sell.push(0);
+    }
+    const last = state.buy.length - 1;
+    if (last < 0) continue;
+    state.buy[last] = (state.buy[last] ?? 0) + (sides.buy[i] ?? 0);
+    state.sell[last] = (state.sell[last] ?? 0) + (sides.sell[i] ?? 0);
+  }
+  state.upto = n;
+}
+
+// ---------------------------------------------------------------------------
+// ATR (Wilder smoothing). Used by the SMC toolkit below: FVG minimum size
+// can be expressed as an ATR multiple, and Order Block displacement is
+// measured against ATR.
+// ---------------------------------------------------------------------------
+
+/** Wilder ATR; entries before the seed window are null. */
+export function atrSeries(candles: Candle[], period: number): (number | null)[] {
+  const n = candles.length;
+  const out: (number | null)[] = new Array(n).fill(null);
+  if (period <= 0 || n === 0) return out;
+  const tr = new Array<number>(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    if (!c) continue;
+    if (i === 0) {
+      tr[i] = c.high - c.low;
+    } else {
+      const prevClose = candles[i - 1]?.close ?? c.close;
+      tr[i] = Math.max(
+        c.high - c.low,
+        Math.abs(c.high - prevClose),
+        Math.abs(c.low - prevClose),
+      );
+    }
+  }
+  if (n < period) return out;
+  let atr = 0;
+  for (let i = 0; i < period; i++) atr += tr[i] ?? 0;
+  atr /= period;
+  out[period - 1] = atr;
+  for (let i = period; i < n; i++) {
+    atr = (atr * (period - 1) + (tr[i] ?? 0)) / period;
+    out[i] = atr;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// SMC zones (FVG + Order Block), aligned with the TradingView
+// "FVG + Order Block Toolkit [ForexCracked]":
+//  - Zones extend right until mitigated or older than Max zone age.
+//  - Mitigation mode "touch": trading into the zone is a partial fill and
+//    crossing the far edge (wick) fills it (the original FVG behaviour).
+//  - Mitigation mode "close" (Toolkit): only a CLOSE crossing the far edge
+//    mitigates the zone; a close entering the zone is the touch marker.
+// Detection runs only over revealed candles, so nothing can look ahead.
+// ---------------------------------------------------------------------------
+
+export type MitigationMode = "touch" | "close";
+
+export interface ZoneMitigation {
+  touchIdx: number | null;
+  filledIdx: number | null; // mitigation candle (mode-dependent)
+  expiredIdx: number | null; // removed by Max zone age before mitigation
+}
+
+function zoneMitigation(
+  candles: Candle[],
+  fromIdx: number,
+  dir: "bull" | "bear",
+  top: number,
+  bottom: number,
+  mode: MitigationMode,
+  maxAge: number,
+): ZoneMitigation {
+  const n = candles.length;
+  let touchIdx: number | null = null;
+  let filledIdx: number | null = null;
+  for (let j = fromIdx + 1; j < n; j++) {
+    const c = candles[j];
+    if (!c) continue;
+    if (mode === "close") {
+      if (dir === "bull") {
+        if (c.close <= bottom) {
+          filledIdx = j;
+          if (touchIdx == null) touchIdx = j;
+          break;
+        }
+        if (c.close <= top && touchIdx == null) touchIdx = j;
+      } else {
+        if (c.close >= top) {
+          filledIdx = j;
+          if (touchIdx == null) touchIdx = j;
+          break;
+        }
+        if (c.close >= bottom && touchIdx == null) touchIdx = j;
+      }
+    } else {
+      if (dir === "bull") {
+        if (c.low <= bottom) {
+          filledIdx = j;
+          if (touchIdx == null) touchIdx = j;
+          break;
+        }
+        if (c.low <= top && touchIdx == null) touchIdx = j;
+      } else {
+        if (c.high >= top) {
+          filledIdx = j;
+          if (touchIdx == null) touchIdx = j;
+          break;
+        }
+        if (c.high >= bottom && touchIdx == null) touchIdx = j;
+      }
+    }
+  }
+  let expiredIdx: number | null = null;
+  if (maxAge > 0) {
+    const expiry = fromIdx + maxAge;
+    if (expiry < n && (filledIdx == null || filledIdx > expiry)) {
+      expiredIdx = expiry;
+      filledIdx = null;
+      if (touchIdx != null && touchIdx > expiry) touchIdx = null;
+    }
+  }
+  return { touchIdx, filledIdx, expiredIdx };
+}
+
+// ---------------------------------------------------------------------------
+// Fair Value Gaps (FVG): a three-candle imbalance. Bullish: candle 3's low
+// is above candle 1's high, leaving the untraded zone [c1.high, c3.low].
+// Bearish: candle 3's high is below candle 1's low, zone [c3.high, c1.low].
+// Minimum size is either a fixed point count or an ATR multiple (ATR read
+// at the third candle).
+// ---------------------------------------------------------------------------
+
+export interface FvgZone {
+  dir: "bull" | "bear";
+  top: number;
+  bottom: number;
+  size: number; // gap size in points
+  startIdx: number; // middle (displacement) candle index in the input array
+  formedIdx: number; // third candle index — the gap exists from here on
+  touchIdx: number | null; // first later candle trading into the zone
+  filledIdx: number | null; // mitigation candle (null while still active)
+  expiredIdx: number | null; // removed by Max zone age
+}
+
+export interface FvgOptions {
+  minGapPoints: number;
+  /** When set (with `atr`), the minimum gap is this × ATR at formation. */
+  minGapAtrMult: number | null;
+  atr: (number | null)[] | null;
+  mitigation: MitigationMode;
+  maxAge: number; // candles; 0 = unlimited
+}
+
+export function detectFvg(candles: Candle[], opts: FvgOptions): FvgZone[] {
+  const zones: FvgZone[] = [];
+  const n = candles.length;
+  for (let i = 2; i < n; i++) {
+    const c1 = candles[i - 2];
+    const c3 = candles[i];
+    if (!c1 || !c3) continue;
+    let dir: "bull" | "bear" | null = null;
+    let top = 0;
+    let bottom = 0;
+    if (c3.low > c1.high) {
+      dir = "bull";
+      bottom = c1.high;
+      top = c3.low;
+    } else if (c3.high < c1.low) {
+      dir = "bear";
+      top = c1.low;
+      bottom = c3.high;
+    }
+    if (!dir) continue;
+    const size = top - bottom;
+    let minRequired = opts.minGapPoints;
+    if (opts.minGapAtrMult != null) {
+      const a = opts.atr?.[i];
+      if (a == null) continue;
+      minRequired = opts.minGapAtrMult * a;
+    }
+    if (size < minRequired) continue;
+    const m = zoneMitigation(candles, i, dir, top, bottom, opts.mitigation, opts.maxAge);
+    zones.push({
+      dir, top, bottom, size,
+      startIdx: i - 1, formedIdx: i,
+      touchIdx: m.touchIdx, filledIdx: m.filledIdx, expiredIdx: m.expiredIdx,
+    });
+  }
+  return zones;
+}
+
+// ---------------------------------------------------------------------------
+// Order Blocks (displacement type, ForexCracked Toolkit): when a candle's
+// body |close − open| exceeds displacement × ATR, the LAST opposite candle
+// within `lookback` candles before it becomes the block — a bullish
+// displacement looks for the last down candle, a bearish one for the last
+// up candle — and that candle's high/low is the zone. One block per
+// (direction, origin candle): repeated displacements re-using the same
+// origin candle do not stack duplicates.
+// ---------------------------------------------------------------------------
+
+export interface ObZone {
+  dir: "bull" | "bear";
+  top: number;
+  bottom: number;
+  startIdx: number; // the origin (opposite) candle — the zone starts here
+  formedIdx: number; // the displacement candle — the block exists from here
+  body: number; // displacement candle body, points
+  touchIdx: number | null;
+  filledIdx: number | null;
+  expiredIdx: number | null;
+}
+
+export interface ObOptions {
+  atr: (number | null)[];
+  dispMult: number;
+  lookback: number;
+  mitigation: MitigationMode;
+  maxAge: number; // candles; 0 = unlimited
+}
+
+export function detectOrderBlocks(candles: Candle[], opts: ObOptions): ObZone[] {
+  const zones: ObZone[] = [];
+  const seen = new Set<string>();
+  const n = candles.length;
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    const a = opts.atr[i];
+    if (!c || a == null || a <= 0) continue;
+    const body = Math.abs(c.close - c.open);
+    if (body <= opts.dispMult * a) continue;
+    if (c.close === c.open) continue;
+    const dir: "bull" | "bear" = c.close > c.open ? "bull" : "bear";
+    let origin = -1;
+    const from = Math.max(0, i - opts.lookback);
+    for (let j = i - 1; j >= from; j--) {
+      const o = candles[j];
+      if (!o) continue;
+      const opposite = dir === "bull" ? o.close < o.open : o.close > o.open;
+      if (opposite) {
+        origin = j;
+        break;
+      }
+    }
+    if (origin < 0) continue;
+    const key = `${dir}|${origin}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const o = candles[origin];
+    if (!o) continue;
+    const top = o.high;
+    const bottom = o.low;
+    const m = zoneMitigation(candles, i, dir, top, bottom, opts.mitigation, opts.maxAge);
+    zones.push({
+      dir, top, bottom,
+      startIdx: origin, formedIdx: i, body,
+      touchIdx: m.touchIdx, filledIdx: m.filledIdx, expiredIdx: m.expiredIdx,
+    });
+  }
+  return zones;
+}
+
+// ---------------------------------------------------------------------------
+// Footprint: per-price-level estimated buy/sell distribution for one candle,
+// grouped into `step`-point price buckets (bucket label = its lower edge).
+// ---------------------------------------------------------------------------
+
+export interface FootprintLevel {
+  price: number; // bucket lower edge
+  buy: number;
+  sell: number;
+  total: number;
+}
+
+export interface FootprintResult {
+  levels: FootprintLevel[]; // sorted by price, descending
+  poc: number; // bucket with the largest total volume
+  totalVol: number;
+  buy: number;
+  sell: number;
+  delta: number;
+}
+
+export function buildFootprint(
+  ticks: TickData,
+  sides: TickSides,
+  fromTick: number,
+  toTick: number,
+  step: number,
+): FootprintResult | null {
+  if (fromTick < 0 || toTick < fromTick || fromTick >= ticks.count) return null;
+  const end = Math.min(toTick, ticks.count - 1);
+  const map = new Map<number, { buy: number; sell: number }>();
+  let buy = 0;
+  let sell = 0;
+  for (let i = fromTick; i <= end; i++) {
+    const price = ticks.price[i] ?? 0;
+    const g = Math.floor(price / Math.max(1, step)) * Math.max(1, step);
+    let lv = map.get(g);
+    if (!lv) {
+      lv = { buy: 0, sell: 0 };
+      map.set(g, lv);
+    }
+    const b = sides.buy[i] ?? 0;
+    const s = sides.sell[i] ?? 0;
+    lv.buy += b;
+    lv.sell += s;
+    buy += b;
+    sell += s;
+  }
+  if (map.size === 0) return null;
+  const levels: FootprintLevel[] = [...map.entries()]
+    .map(([price, v]) => ({ price, buy: v.buy, sell: v.sell, total: v.buy + v.sell }))
+    .sort((a, b) => b.price - a.price);
+  let poc = levels[0]?.price ?? 0;
+  let maxTotal = -1;
+  for (const l of levels) {
+    if (l.total > maxTotal) {
+      maxTotal = l.total;
+      poc = l.price;
+    }
+  }
+  return { levels, poc, totalVol: buy + sell, buy, sell, delta: buy - sell };
+}
+
 export function fmtPrice(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }

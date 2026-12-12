@@ -15,6 +15,20 @@
       "when": 1797089568134,
       "tag": "0002_tx_tick_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797093521854,
+      "tag": "0003_add_sync_runs_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797094176332,
+      "tag": "0004_add_lazy_load_cache_tables",
+      "breakpoints": true
     }
   ]
 }

@@ -1,15 +1,45 @@
 // Actions for the TX near-month tick charting terminal.
 //
-// Data flow: `seedData` imports the verified TaifexRPT compact tick JSON
-// (embedded in the server bundle as gzip+base64 in ./seed-data.ts) into the
-// DB exactly once. `getDataset` returns per-day summaries plus provenance;
-// `getDayTicks` returns one trading day's delta-encoded ticks for replay.
+// Loading model (on-demand, three layers — no scheduled sync):
+//  1. DB cache: a day already read once is served straight from the DB.
+//  2. GitHub cache: b10036337/taifex-tx-chart data/tx/<date>.json (varint
+//     base64). The repo is public, so the server fetches the raw file
+//     directly without authorization; a 404 genuinely means the day is
+//     absent. If the direct fetch fails for another reason (network/5xx),
+//     the user's agent is asked — via ctx.agent.spawnTask — to fetch the
+//     file through the GitHub connector and hand it back through
+//     importGithubDay; reportGithubMiss records a confirmed absence.
+//  3. Google Drive: only when GitHub does not have the day, the public
+//     TaifexRPT folder's Daily_YYYY_MM_DD.zip is downloaded and parsed;
+//     the day lands in the DB cache flagged "pending push to GitHub".
+// Failed loads (weekend fake files, corrupt uploads, dates not yet on
+// Drive) are cached in load_failures until the user retries explicitly.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, eq } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { SeedContracts } from "@space/privileged";
 import * as schema from "./schema";
+
+// Public Google Drive folder "TaifexRPT" (root). Year subfolders are found
+// by name (e.g. "2026") at load time, so a new year is picked up on its own.
+const DRIVE_ROOT_FOLDER_ID = "1mLvxQdqEQUty9EOeUQ33BoQcqxToM-SE";
+const GITHUB_REPO = "b10036337/taifex-tx-chart";
+// A GitHub agent fetch left pending longer than this is treated as stale
+// and may be started again.
+const GITHUB_PENDING_STALE_MS = 15 * 60_000;
+
+const dateArg = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((d) => d >= "2011-01-01", { message: "日期需在 2011-01-01 之後" })
+  .refine(
+    (d) => {
+      const t = new Date(`${d}T00:00:00Z`);
+      return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
+    },
+    { message: "日期格式不正確" },
+  );
 
 const daySummary = z.object({
   date: z.string(),
@@ -21,6 +51,15 @@ const daySummary = z.object({
   high: z.number(),
   low: z.number(),
   close: z.number(),
+  origin: z.string(), // "seed" | "github" | "drive"
+  pendingPush: z.boolean(),
+});
+
+const failureItem = z.object({
+  date: z.string(),
+  stage: z.string(),
+  reason: z.string(),
+  attemptedAt: z.string(),
 });
 
 const datasetResponse = z.object({
@@ -29,6 +68,8 @@ const datasetResponse = z.object({
   name: z.string(),
   days: z.array(daySummary),
   missing: z.array(z.object({ date: z.string(), reason: z.string() })),
+  failures: z.array(failureItem),
+  pendingPush: z.array(z.string()),
   totalTicks: z.number(),
 });
 
@@ -50,6 +91,40 @@ const seedResponse = z.object({
   totalTicks: z.number(),
 });
 
+const loadResponse = z.object({
+  outcome: z.enum(["loaded", "pending", "failed"]),
+  via: z.string().nullable(), // "cache" | "github" | "drive" when loaded
+  stage: z.string().nullable(), // stage in progress / failed at
+  reason: z.string(),
+  attemptedAt: z.string().nullable(),
+  tickCount: z.number().nullable(),
+});
+
+const loadStateResponse = z.object({
+  status: z.string(), // "cached" | "github_pending" | "github_miss" | "failed" | "none"
+  detail: z.string(),
+  updatedAt: z.string().nullable(),
+  reason: z.string().nullable(),
+  attemptedAt: z.string().nullable(),
+});
+
+const cacheStatusResponse = z.object({
+  cachedDays: z.number(),
+  pendingPush: z.array(
+    z.object({ date: z.string(), contract: z.string(), tickCount: z.number() }),
+  ),
+  failures: z.array(failureItem),
+});
+
+const exportResponse = z.object({
+  date: z.string(),
+  path: z.string(),
+  content: z.string(),
+  indexContent: z.string(),
+});
+
+const okResponse = z.object({ ok: z.literal(true) });
+
 type SeedDay = {
   date: string;
   contract: string;
@@ -70,7 +145,7 @@ type SeedFile = {
 export const Actions = {
   seedData: defineAction({
     description:
-      "Imports the verified TX near-month tick dataset (2026-11-12 to 2026-12-11, 21 trading days) into the database once; later calls are no-ops that report the stored counts.",
+      "Imports the verified TX near-month tick dataset (2026-11-12 to 2026-12-11, 21 trading days) into the database once as the initial cache; later calls are no-ops that report the stored counts.",
     request: z.object({}),
     response: seedResponse,
     privileged: [SeedContracts.unpackSeedPayload],
@@ -87,6 +162,7 @@ export const Actions = {
 
       const { json } = await ctx.executePrivileged(SeedContracts.unpackSeedPayload, {});
       const file = JSON.parse(json) as SeedFile;
+      const loadedAt = new Date().toISOString();
 
       const statements: BatchItem<"sqlite">[] = [
         db.insert(schema.datasetMeta).values({
@@ -116,6 +192,12 @@ export const Actions = {
             date: day.date,
             payload: JSON.stringify({ dt: day.dt, dp: day.dp, vol: day.vol }),
           }),
+          db.insert(schema.dayCacheMeta).values({
+            date: day.date,
+            origin: "seed",
+            pendingPush: 0,
+            loadedAt,
+          }),
         );
       }
       const [first, ...rest] = statements;
@@ -127,13 +209,19 @@ export const Actions = {
 
   getDataset: defineAction({
     description:
-      "Returns the dataset provenance, per-day summaries (contract, OHLC, tick count, volume) for daily candles, and the list of missing trading days.",
+      "Returns the cached days (per-day summaries with cache origin and pending-push flags), dataset provenance, the seed's missing-day record, cached load failures, and the dates waiting to be written back to GitHub.",
     request: z.object({}),
     response: datasetResponse,
     handler: async (ctx): Promise<z.infer<typeof datasetResponse>> => {
       const db = ctx.db<typeof schema>();
       const [meta] = await db.select().from(schema.datasetMeta).limit(1);
       const days = await db.select().from(schema.tradingDays).orderBy(asc(schema.tradingDays.date));
+      const metas = await db.select().from(schema.dayCacheMeta);
+      const metaByDate = new Map(metas.map((m) => [m.date, m]));
+      const failures = await db
+        .select()
+        .from(schema.loadFailures)
+        .orderBy(asc(schema.loadFailures.date));
       return {
         seeded: days.length > 0,
         source: meta?.source ?? "",
@@ -148,8 +236,17 @@ export const Actions = {
           high: d.high,
           low: d.low,
           close: d.close,
+          origin: metaByDate.get(d.date)?.origin ?? "seed",
+          pendingPush: (metaByDate.get(d.date)?.pendingPush ?? 0) === 1,
         })),
         missing: meta ? (JSON.parse(meta.missingJson) as { date: string; reason: string }[]) : [],
+        failures: failures.map((f) => ({
+          date: f.date,
+          stage: f.stage,
+          reason: f.reason,
+          attemptedAt: f.attemptedAt,
+        })),
+        pendingPush: metas.filter((m) => m.pendingPush === 1).map((m) => m.date).sort(),
         totalTicks: days.reduce((sum, d) => sum + d.tickCount, 0),
       };
     },
@@ -157,8 +254,8 @@ export const Actions = {
 
   getDayTicks: defineAction({
     description:
-      "Returns one trading day's delta-encoded TX near-month ticks (dt/dp/vol JSON payload) for candle aggregation and tick replay.",
-    request: z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }),
+      "Returns one cached trading day's delta-encoded TX near-month ticks (dt/dp/vol JSON payload) for candle aggregation and tick replay.",
+    request: z.object({ date: dateArg }),
     response: dayTicksResponse,
     handler: async (ctx, args): Promise<z.infer<typeof dayTicksResponse>> => {
       const db = ctx.db<typeof schema>();
@@ -173,7 +270,7 @@ export const Actions = {
         .where(eq(schema.dayTicks.date, args.date))
         .limit(1);
       if (!day || !ticks) {
-        throw new Error(`查無此交易日資料：${args.date}`);
+        throw new Error(`此日期尚未載入快取：${args.date}`);
       }
       return {
         date: day.date,
@@ -184,7 +281,621 @@ export const Actions = {
       };
     },
   }),
+
+  loadDay: defineAction({
+    description:
+      "On-demand load of one trading day: serves the DB cache when present; otherwise fetches the public GitHub data cache raw file directly (404 = absent, proceed to Drive; other failures fall back to an agent task through the GitHub connector, reported back via importGithubDay / reportGithubMiss). Cached failures are returned without re-downloading unless retry=true.",
+    request: z.object({ date: dateArg, retry: z.boolean().optional() }),
+    response: loadResponse,
+    privileged: [SeedContracts.fetchGithubDay, SeedContracts.decodeGithubDayFile],
+    handler: async (ctx, args): Promise<z.infer<typeof loadResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const date = args.date;
+
+      const [cached] = await db
+        .select()
+        .from(schema.tradingDays)
+        .where(eq(schema.tradingDays.date, date))
+        .limit(1);
+      if (cached) {
+        const [meta] = await db
+          .select()
+          .from(schema.dayCacheMeta)
+          .where(eq(schema.dayCacheMeta.date, date))
+          .limit(1);
+        return {
+          outcome: "loaded",
+          via: "cache",
+          stage: null,
+          reason: `已在快取中（來源：${originLabel(meta?.origin ?? "seed")}）`,
+          attemptedAt: null,
+          tickCount: cached.tickCount,
+        };
+      }
+
+      if (args.retry) {
+        await db.delete(schema.loadFailures).where(eq(schema.loadFailures.date, date));
+        await db.delete(schema.loadState).where(eq(schema.loadState.date, date));
+      } else {
+        const [failure] = await db
+          .select()
+          .from(schema.loadFailures)
+          .where(eq(schema.loadFailures.date, date))
+          .limit(1);
+        if (failure) {
+          return {
+            outcome: "failed",
+            via: null,
+            stage: failure.stage,
+            reason: failure.reason,
+            attemptedAt: failure.attemptedAt,
+            tickCount: null,
+          };
+        }
+      }
+
+      // GitHub layer, step 1: direct fetch of the public raw file.
+      const gh = await ctx.executePrivileged(SeedContracts.fetchGithubDay, { date });
+      if (gh.found && gh.content) {
+        const decoded = await ctx.executePrivileged(SeedContracts.decodeGithubDayFile, {
+          content: gh.content,
+        });
+        if (decoded.ok && decoded.payload && decoded.contract && decoded.startPrice != null) {
+          if (decoded.date !== date) {
+            return {
+              outcome: "failed",
+              via: null,
+              stage: "github",
+              reason: `GitHub 檔案日期 ${decoded.date ?? "?"} 與請求 ${date} 不符`,
+              attemptedAt: new Date().toISOString(),
+              tickCount: null,
+            };
+          }
+          await insertDay(ctx, {
+            date,
+            contract: decoded.contract,
+            startPrice: decoded.startPrice,
+            payload: decoded.payload,
+            origin: "github",
+            pendingPush: false,
+          });
+          return {
+            outcome: "loaded",
+            via: "github",
+            stage: null,
+            reason: "已從 GitHub 快取讀入",
+            attemptedAt: null,
+            tickCount: decoded.tickCount,
+          };
+        }
+        // A readable but undecodable file: record it, do not fall through
+        // silently — the user should see the real reason. Drive may still
+        // have the day, so continue to the agent path only when decode
+        // failed for a non-format reason is overkill; treat as failure.
+        await recordFailure(ctx, date, "github", decoded.reason);
+        return {
+          outcome: "failed",
+          via: null,
+          stage: "github",
+          reason: decoded.reason,
+          attemptedAt: new Date().toISOString(),
+          tickCount: null,
+        };
+      }
+
+      // Public repo: a 404 means the day file genuinely is not on GitHub —
+      // record the miss and let the client proceed straight to Drive.
+      if (gh.httpStatus === 404) {
+        const detail = "GitHub 資料快取無此日期檔案（公開 repo 直讀 404），改從 Drive 讀取";
+        await db
+          .insert(schema.loadState)
+          .values({ date, status: "github_miss", detail, updatedAt: new Date().toISOString() })
+          .onConflictDoUpdate({
+            target: schema.loadState.date,
+            set: { status: "github_miss", detail, updatedAt: new Date().toISOString() },
+          });
+        return {
+          outcome: "pending",
+          via: null,
+          stage: "drive",
+          reason: detail,
+          attemptedAt: new Date().toISOString(),
+          tickCount: null,
+        };
+      }
+
+      // GitHub layer, step 2 (fallback): the direct fetch failed for a
+      // non-404 reason, so ask the user's agent to fetch the file through
+      // the GitHub connector and hand it back via importGithubDay (or
+      // reportGithubMiss when the file is absent).
+      const [state] = await db
+        .select()
+        .from(schema.loadState)
+        .where(eq(schema.loadState.date, date))
+        .limit(1);
+      const now = Date.now();
+      if (
+        state?.status === "github_pending" &&
+        now - new Date(state.updatedAt).getTime() < GITHUB_PENDING_STALE_MS
+      ) {
+        return {
+          outcome: "pending",
+          via: null,
+          stage: "github",
+          reason: state.detail,
+          attemptedAt: state.updatedAt,
+          tickCount: null,
+        };
+      }
+      if (state?.status === "github_miss") {
+        return {
+          outcome: "pending",
+          via: null,
+          stage: "drive",
+          reason: state.detail,
+          attemptedAt: state.updatedAt,
+          tickCount: null,
+        };
+      }
+
+      const detail = `${gh.note}；已請 Muse 透過 GitHub 連接器讀取 data/tx/${date}.json，完成後會自動存入快取`;
+      await db
+        .insert(schema.loadState)
+        .values({ date, status: "github_pending", detail, updatedAt: new Date().toISOString() })
+        .onConflictDoUpdate({
+          target: schema.loadState.date,
+          set: { status: "github_pending", detail, updatedAt: new Date().toISOString() },
+        });
+      const spawned = await ctx.agent.spawnTask(
+        `請到 GitHub private repo ${GITHUB_REPO} 讀取檔案 data/tx/${date}.json（用 GitHub 連接器的 get_file_contents）。` +
+          `若檔案存在：把檔案完整內容透過本看盤介面的 importGithubDay action 存入快取（參數 date="${date}"、content=檔案完整 JSON 文字；檔案太大時可把檔案存到本機路徑後以 {"$file": "<路徑>"} 傳入 content）。` +
+          `若檔案不存在（404）：改呼叫 reportGithubMiss action（參數 date="${date}"、reason="GitHub repo 無此日期檔案"）。` +
+          `只處理這一個日期，不要讀取或回傳其他資料。`,
+        { expectsAction: "importGithubDay", dedupeKey: `github-day-${date}` },
+      );
+      if (!spawned.ok) {
+        await db
+          .update(schema.loadState)
+          .set({
+            status: "github_miss",
+            detail: `無法啟動 GitHub 讀取（${spawned.error}），可改從 Drive 直接讀取`,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(schema.loadState.date, date));
+        return {
+          outcome: "pending",
+          via: null,
+          stage: "drive",
+          reason: "GitHub 讀取無法啟動，可改從 Drive 直接讀取",
+          attemptedAt: new Date().toISOString(),
+          tickCount: null,
+        };
+      }
+      return {
+        outcome: "pending",
+        via: null,
+        stage: "github",
+        reason: detail,
+        attemptedAt: new Date().toISOString(),
+        tickCount: null,
+      };
+    },
+  }),
+
+  loadDayFromDrive: defineAction({
+    description:
+      "Loads one trading day straight from the public TaifexRPT Google Drive folder (used when GitHub does not have the day, or the user skips the GitHub step): finds the year folder and Daily_YYYY_MM_DD.zip, parses the TX near-month ticks, caches the day flagged pending-push, and caches failures (fake/corrupt/not-yet-uploaded) until retried.",
+    request: z.object({ date: dateArg, retry: z.boolean().optional() }),
+    response: loadResponse,
+    privileged: [SeedContracts.listDriveFolder, SeedContracts.fetchDriveDay],
+    handler: async (ctx, args): Promise<z.infer<typeof loadResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const date = args.date;
+
+      const [cached] = await db
+        .select()
+        .from(schema.tradingDays)
+        .where(eq(schema.tradingDays.date, date))
+        .limit(1);
+      if (cached) {
+        return {
+          outcome: "loaded",
+          via: "cache",
+          stage: null,
+          reason: "已在快取中",
+          attemptedAt: null,
+          tickCount: cached.tickCount,
+        };
+      }
+      if (args.retry) {
+        await db.delete(schema.loadFailures).where(eq(schema.loadFailures.date, date));
+      } else {
+        const [failure] = await db
+          .select()
+          .from(schema.loadFailures)
+          .where(eq(schema.loadFailures.date, date))
+          .limit(1);
+        if (failure) {
+          return {
+            outcome: "failed",
+            via: null,
+            stage: failure.stage,
+            reason: failure.reason,
+            attemptedAt: failure.attemptedAt,
+            tickCount: null,
+          };
+        }
+      }
+
+      const year = date.slice(0, 4);
+      let fileId: string | null = null;
+      try {
+        const root = await ctx.executePrivileged(SeedContracts.listDriveFolder, {
+          folderId: DRIVE_ROOT_FOLDER_ID,
+        });
+        const folder = root.entries.find((e) => e.name === year);
+        if (!folder) {
+          const reason = `Drive 上找不到 ${year} 年資料夾`;
+          await recordFailure(ctx, date, "drive", reason);
+          return failedNow("drive", reason);
+        }
+        const listing = await ctx.executePrivileged(SeedContracts.listDriveFolder, {
+          folderId: folder.id,
+        });
+        const want = `Daily_${date.replaceAll("-", "_")}.zip`;
+        fileId = listing.entries.find((e) => e.name === want)?.id ?? null;
+      } catch (e) {
+        const reason = `Drive 資料夾清單讀取失敗：${e instanceof Error ? e.message : String(e)}`;
+        await recordFailure(ctx, date, "drive", reason);
+        return failedNow("drive", reason);
+      }
+      if (!fileId) {
+        const reason =
+          "Drive 上尚無此日期檔案（可能為非交易日，或來源尚未上傳；期交所檔案通常於交易日隔天上午上傳）";
+        await recordFailure(ctx, date, "drive", reason);
+        return failedNow("drive", reason);
+      }
+
+      const res = await ctx.executePrivileged(SeedContracts.fetchDriveDay, { fileId });
+      if (res.outcome !== "imported" || !res.payload || !res.contract || res.startPrice == null) {
+        const reason =
+          res.outcome === "fake"
+            ? `非交易日：${res.reason}（週末／假日期交所無資料，Drive 上為 404 假檔）`
+            : res.reason || "Drive 檔案解析失敗";
+        await recordFailure(ctx, date, "drive", reason);
+        return failedNow("drive", reason);
+      }
+      const parsed = JSON.parse(res.payload) as { dt: number[]; dp: number[]; vol: number[] };
+      await insertDay(ctx, {
+        date,
+        contract: res.contract,
+        startPrice: res.startPrice,
+        payload: res.payload,
+        origin: "drive",
+        pendingPush: true,
+      });
+      return {
+        outcome: "loaded",
+        via: "drive",
+        stage: null,
+        reason: "已從 Drive 下載解析並存入快取（待寫回 GitHub）",
+        attemptedAt: null,
+        tickCount: parsed.dt.length,
+      };
+    },
+  }),
+
+  importGithubDay: defineAction({
+    description:
+      "Stores one day file fetched from the GitHub data cache (data/tx/<date>.json content, JSON text or base64) into the DB cache with origin=github. Called by the agent task that loadDay spawns, after it reads the file through the GitHub connector.",
+    request: z.object({ date: dateArg, content: z.string().min(1) }),
+    response: loadResponse,
+    privileged: [SeedContracts.decodeGithubDayFile],
+    handler: async (ctx, args): Promise<z.infer<typeof loadResponse>> => {
+      const decoded = await ctx.executePrivileged(SeedContracts.decodeGithubDayFile, {
+        content: args.content,
+      });
+      if (!decoded.ok || !decoded.payload || !decoded.contract || decoded.startPrice == null) {
+        throw new Error(`GitHub 檔案匯入失敗：${decoded.reason}`);
+      }
+      if (decoded.date !== args.date) {
+        throw new Error(`GitHub 檔案日期 ${decoded.date ?? "?"} 與請求 ${args.date} 不符`);
+      }
+      await insertDay(ctx, {
+        date: args.date,
+        contract: decoded.contract,
+        startPrice: decoded.startPrice,
+        payload: decoded.payload,
+        origin: "github",
+        pendingPush: false,
+      });
+      return {
+        outcome: "loaded",
+        via: "github",
+        stage: null,
+        reason: "已從 GitHub 快取讀入",
+        attemptedAt: null,
+        tickCount: decoded.tickCount,
+      };
+    },
+  }),
+
+  reportGithubMiss: defineAction({
+    description:
+      "Records that the GitHub data cache has no file for a date (confirmed through the GitHub connector), so the loader proceeds to the Drive step instead of waiting.",
+    request: z.object({ date: dateArg, reason: z.string().min(1).max(500) }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.loadState)
+        .values({
+          date: args.date,
+          status: "github_miss",
+          detail: args.reason,
+          updatedAt: new Date().toISOString(),
+        })
+        .onConflictDoUpdate({
+          target: schema.loadState.date,
+          set: {
+            status: "github_miss",
+            detail: args.reason,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getLoadState: defineAction({
+    description:
+      "Returns one date's current load state (cached / github_pending / github_miss / failed / none) so the UI can poll while a GitHub agent fetch is in flight.",
+    request: z.object({ date: dateArg }),
+    response: loadStateResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof loadStateResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const [day] = await db
+        .select()
+        .from(schema.tradingDays)
+        .where(eq(schema.tradingDays.date, args.date))
+        .limit(1);
+      if (day) {
+        return { status: "cached", detail: "已載入快取", updatedAt: null, reason: null, attemptedAt: null };
+      }
+      const [failure] = await db
+        .select()
+        .from(schema.loadFailures)
+        .where(eq(schema.loadFailures.date, args.date))
+        .limit(1);
+      if (failure) {
+        return {
+          status: "failed",
+          detail: failure.reason,
+          updatedAt: failure.attemptedAt,
+          reason: failure.reason,
+          attemptedAt: failure.attemptedAt,
+        };
+      }
+      const [state] = await db
+        .select()
+        .from(schema.loadState)
+        .where(eq(schema.loadState.date, args.date))
+        .limit(1);
+      if (state) {
+        return {
+          status: state.status,
+          detail: state.detail,
+          updatedAt: state.updatedAt,
+          reason: null,
+          attemptedAt: null,
+        };
+      }
+      return { status: "none", detail: "", updatedAt: null, reason: null, attemptedAt: null };
+    },
+  }),
+
+  getCacheStatus: defineAction({
+    description:
+      "Returns the cache overview for the data panel: cached day count, the pending-push list (days loaded from Drive not yet on GitHub), and cached load failures.",
+    request: z.object({}),
+    response: cacheStatusResponse,
+    handler: async (ctx): Promise<z.infer<typeof cacheStatusResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const days = await db.select().from(schema.tradingDays);
+      const metas = await db.select().from(schema.dayCacheMeta);
+      const dayByDate = new Map(days.map((d) => [d.date, d]));
+      const failures = await db
+        .select()
+        .from(schema.loadFailures)
+        .orderBy(asc(schema.loadFailures.date));
+      return {
+        cachedDays: days.length,
+        pendingPush: metas
+          .filter((m) => m.pendingPush === 1)
+          .map((m) => ({
+            date: m.date,
+            contract: dayByDate.get(m.date)?.contract ?? "",
+            tickCount: dayByDate.get(m.date)?.tickCount ?? 0,
+          }))
+          .sort((a, b) => a.date.localeCompare(b.date)),
+        failures: failures.map((f) => ({
+          date: f.date,
+          stage: f.stage,
+          reason: f.reason,
+          attemptedAt: f.attemptedAt,
+        })),
+      };
+    },
+  }),
+
+  exportPendingDay: defineAction({
+    description:
+      "Builds the GitHub write-back files for one pending-push day: the data/tx/<date>.json content (varint base64, same format as the repo) and the updated data/index.json content including every cached day. The artifact cannot push to the private repo itself; the user approves and Muse performs the push.",
+    request: z.object({ date: dateArg }),
+    response: exportResponse,
+    privileged: [SeedContracts.encodeGithubDayFile],
+    handler: async (ctx, args): Promise<z.infer<typeof exportResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const [day] = await db
+        .select()
+        .from(schema.tradingDays)
+        .where(eq(schema.tradingDays.date, args.date))
+        .limit(1);
+      const [ticks] = await db
+        .select()
+        .from(schema.dayTicks)
+        .where(eq(schema.dayTicks.date, args.date))
+        .limit(1);
+      if (!day || !ticks) throw new Error(`此日期尚未載入快取：${args.date}`);
+      const encoded = await ctx.executePrivileged(SeedContracts.encodeGithubDayFile, {
+        date: day.date,
+        contract: day.contract,
+        startPrice: day.startPrice,
+        payload: ticks.payload,
+      });
+      const days = await db.select().from(schema.tradingDays).orderBy(asc(schema.tradingDays.date));
+      const [meta] = await db.select().from(schema.datasetMeta).limit(1);
+      const index = {
+        symbol: "TX",
+        name: "台指期近月",
+        format:
+          "per-day JSON; data is base64 of varint stream per tick: dt seconds since previous tick (first tick: seconds since previous calendar day 15:00), dp zigzag price change (first: from start_price), vol contracts",
+        days: days.map((d) => ({
+          date: d.date,
+          contract: d.contract,
+          tick_count: d.tickCount,
+          path: `data/tx/${d.date}.json`,
+        })),
+        missing: meta
+          ? (JSON.parse(meta.missingJson) as { date: string; reason: string }[])
+          : [],
+      };
+      return {
+        date: day.date,
+        path: `data/tx/${day.date}.json`,
+        content: encoded.content,
+        indexContent: JSON.stringify(index, null, 1),
+      };
+    },
+  }),
+
+  markPushed: defineAction({
+    description:
+      "Clears a day's pending-push flag after the user confirms its file has been pushed to the GitHub repo (the push itself is performed by Muse with the user's approval, not by the artifact).",
+    request: z.object({ date: dateArg }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.dayCacheMeta)
+        .set({ pendingPush: 0 })
+        .where(eq(schema.dayCacheMeta.date, args.date));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteCachedDay: defineAction({
+    description:
+      "Removes one day from the local DB cache (GitHub and Drive copies are untouched), so the next selection re-runs the on-demand load chain. Used for cache repair and testing.",
+    request: z.object({ date: dateArg }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db.batch([
+        db.delete(schema.tradingDays).where(eq(schema.tradingDays.date, args.date)),
+        db.delete(schema.dayTicks).where(eq(schema.dayTicks.date, args.date)),
+        db.delete(schema.dayCacheMeta).where(eq(schema.dayCacheMeta.date, args.date)),
+        db.delete(schema.loadState).where(eq(schema.loadState.date, args.date)),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
 } satisfies ActionsModule;
+
+// Inserts one fully parsed day into the cache (summary + ticks + provenance)
+// and clears any failure/state rows for it. Never overwrites an existing
+// cached day.
+async function insertDay(
+  ctx: Ctx,
+  args: {
+    date: string;
+    contract: string;
+    startPrice: number;
+    payload: string;
+    origin: "github" | "drive";
+    pendingPush: boolean;
+  },
+) {
+  const db = ctx.db<typeof schema>();
+  const [existing] = await db
+    .select()
+    .from(schema.tradingDays)
+    .where(eq(schema.tradingDays.date, args.date))
+    .limit(1);
+  if (existing) return;
+  const parsed = JSON.parse(args.payload) as { dt: number[]; dp: number[]; vol: number[] };
+  const stats = decodeDayStats({
+    date: args.date,
+    contract: args.contract,
+    start_price: args.startPrice,
+    dt: parsed.dt,
+    dp: parsed.dp,
+    vol: parsed.vol,
+  });
+  await db.batch([
+    db.insert(schema.tradingDays).values({
+      date: args.date,
+      contract: args.contract,
+      startPrice: args.startPrice,
+      tickCount: parsed.dt.length,
+      totalVol: stats.totalVol,
+      open: stats.open,
+      high: stats.high,
+      low: stats.low,
+      close: stats.close,
+    }),
+    db.insert(schema.dayTicks).values({ date: args.date, payload: args.payload }),
+    db.insert(schema.dayCacheMeta).values({
+      date: args.date,
+      origin: args.origin,
+      pendingPush: args.pendingPush ? 1 : 0,
+      loadedAt: new Date().toISOString(),
+    }),
+    db.delete(schema.loadFailures).where(eq(schema.loadFailures.date, args.date)),
+    db.delete(schema.loadState).where(eq(schema.loadState.date, args.date)),
+  ]);
+  ctx.invalidateQueries();
+}
+
+async function recordFailure(ctx: Ctx, date: string, stage: string, reason: string) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .insert(schema.loadFailures)
+    .values({ date, stage, reason, attemptedAt: new Date().toISOString() })
+    .onConflictDoUpdate({
+      target: schema.loadFailures.date,
+      set: { stage, reason, attemptedAt: new Date().toISOString() },
+    });
+  await db.delete(schema.loadState).where(eq(schema.loadState.date, date));
+}
+
+function failedNow(stage: string, reason: string): z.infer<typeof loadResponse> {
+  return {
+    outcome: "failed",
+    via: null,
+    stage,
+    reason,
+    attemptedAt: new Date().toISOString(),
+    tickCount: null,
+  };
+}
+
+function originLabel(origin: string): string {
+  return origin === "github" ? "GitHub 快取" : origin === "drive" ? "Drive" : "初始資料集";
+}
 
 // Decode one day's delta arrays just far enough to compute its OHLC and
 // total volume for the summary row.
