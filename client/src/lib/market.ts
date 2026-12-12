@@ -874,10 +874,49 @@ export function buildFootprint(
   return { levels, poc, totalVol: buy + sell, buy, sell, delta: buy - sell };
 }
 
+// ---------------------------------------------------------------------------
+// Trade-journal time mapping. Journal timestamps are ISO 8601 strings whose
+// wall clock is Asia/Taipei (the form and the quick-record buttons always
+// write +08:00). A wall-clock time maps to a trading day + sec offset (sec
+// counts from the previous calendar day's 15:00, the tick time base):
+//   wall >= 15:00  -> trading day = next calendar date (night-session open)
+//   wall <  15:00  -> trading day = same calendar date (after-midnight night
+//                     session and the day session both belong to it)
+// Arithmetic treats the wall clock as UTC so no timezone database is needed
+// and the two functions round-trip exactly.
+// ---------------------------------------------------------------------------
+
+export function isoToTradingPos(iso: string): { date: string; sec: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(iso);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const hh = Number(m[4]);
+  const mm = Number(m[5]);
+  const ss = Number(m[6] ?? 0);
+  if (hh >= 15) {
+    const next = new Date(Date.UTC(y, mo - 1, d) + 86_400_000);
+    return { date: next.toISOString().slice(0, 10), sec: (hh - 15) * 3600 + mm * 60 + ss };
+  }
+  return { date: `${m[1]}-${m[2]}-${m[3]}`, sec: (hh + 9) * 3600 + mm * 60 + ss };
+}
+
+/** Inverse of isoToTradingPos: trading day + sec offset -> ISO (+08:00). */
+export function tradingSecToIso(date: string, sec: number): string {
+  const [y = 1970, mo = 1, d = 1] = date.split("-").map(Number);
+  const base = Date.UTC(y, mo - 1, d) - 86_400_000 + 15 * 3600_000 + sec * 1000;
+  const t = new Date(base);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${t.getUTCFullYear()}-${p(t.getUTCMonth() + 1)}-${p(t.getUTCDate())}` +
+    `T${p(t.getUTCHours())}:${p(t.getUTCMinutes())}:${p(t.getUTCSeconds())}+08:00`
+  );
+}
+
 export function fmtPrice(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }
-
 export function fmtSigned(n: number): string {
   const r = Math.round(n);
   return (r > 0 ? "+" : "") + r.toLocaleString("en-US");

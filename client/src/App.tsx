@@ -21,7 +21,10 @@ import {
   type IndicatorData,
   type MaFlags,
   type ObBox,
+  type TradeMark,
 } from "./components/Chart";
+import { BacktestPanel } from "./components/BacktestPanel";
+import { TradeJournal } from "./components/TradeJournal";
 import {
 advanceOrderFlow,
 aggregateIntraday,
@@ -41,6 +44,7 @@ firstIndexAtOrAfter,
 fmtPrice,
 fmtSigned,
 fmtVol,
+isoToTradingPos,
 macd,
 newOrderFlowState,
 partialDayCandle,
@@ -1209,6 +1213,92 @@ export function App() {
   const changeColor =
     change == null ? "text-[var(--dim)]" : change > 0 ? "text-[#e8452c]" : change < 0 ? "text-[#1faa6b]" : "text-[var(--dim)]";
 
+  // ---- Trade journal: rows + chart marks (backtest-generated) ---------------
+  const tradesQuery = useQuery({ queryKey: ["trades"], queryFn: () => api.listTrades({}) });
+  const trades = useMemo(() => tradesQuery.data?.trades ?? [], [tradesQuery.data]);
+  const [showTradeMarks, setShowTradeMarks] = useState(true);
+  const [showBacktestMarks, setShowBacktestMarks] = useState(true);
+  const [showAllMarks, setShowAllMarks] = useState(false);
+
+  const cursorSec = ticks && cursor > 0 ? (ticks.sec[cursor - 1] ?? 0) : -1;
+
+  // Map journal trades onto the visible candles. Intraday views only carry
+  // the active trading day, so a mark appears when its entry (or exit) falls
+  // on that day; the daily view maps by trading-day index. In replay mode
+  // marks after the cursor stay hidden (anti-lookahead) unless the user
+  // turns on 顯示全部標記； an exit that exists but is not yet revealed makes
+  // the trade render as still open.
+  const tradeMarks: TradeMark[] = useMemo(() => {
+    if (!showTradeMarks || !ticks || candles.length === 0) return [];
+    const marks: TradeMark[] = [];
+    const antiLook = viewMode === "replay" && !showAllMarks;
+    for (const t of trades) {
+      if (t.source === "backtest" && !showBacktestMarks) continue;
+      const ep = isoToTradingPos(t.entryTime);
+      if (!ep) continue;
+      const xp = t.exitTime ? isoToTradingPos(t.exitTime) : null;
+      const closedLabel = `${fmtSigned(t.grossPnlPoints ?? 0)}點 ${fmtSigned(Math.round(t.netPnlTwd ?? 0))}元`;
+      if (tf === "D") {
+        const findIdx = (date: string) => {
+          const di = days.findIndex((d) => d.date === date);
+          return di >= 0 ? candles.findIndex((c) => c.start === di) : -1;
+        };
+        const eIdx = findIdx(ep.date);
+        const entry =
+          eIdx >= 0 && !(antiLook && ep.date === activeDate && ep.sec > cursorSec)
+            ? { idx: eIdx, price: t.entryPrice, side: t.side }
+            : null;
+        let exit: { idx: number; price: number } | null = null;
+        let open = t.exitTime == null;
+        if (xp && t.exitPrice != null) {
+          const xIdx = findIdx(xp.date);
+          const hidden =
+            antiLook && (xp.date > (activeDate ?? "") || (xp.date === activeDate && xp.sec > cursorSec));
+          if (xIdx >= 0 && !hidden) {
+            exit = { idx: xIdx, price: t.exitPrice };
+            open = false;
+          } else if (xIdx >= 0 && hidden) {
+            open = true; // exited later than the replay cursor: still open here
+          } else {
+            open = false; // exited on a day outside this view
+          }
+        }
+        if (!entry && !exit) continue;
+        marks.push({ entry, exit, label: open ? (entry ? "未平倉" : null) : closedLabel, open });
+      } else {
+        let entry: TradeMark["entry"] = null;
+        let skip = false;
+        if (ep.date === activeDate && !(mode === "day" && ep.sec < DAY_START)) {
+          const idx = candles.findIndex((c) => c.start === bucketStart(ep.sec, tf));
+          if (idx >= 0) {
+            if (antiLook && ep.sec > cursorSec) skip = true;
+            else entry = { idx, price: t.entryPrice, side: t.side };
+          }
+        }
+        if (skip) continue;
+        let exit: TradeMark["exit"] = null;
+        let open = t.exitTime == null;
+        if (xp && t.exitPrice != null) {
+          if (xp.date === activeDate && !(mode === "day" && xp.sec < DAY_START)) {
+            const idx = candles.findIndex((c) => c.start === bucketStart(xp.sec, tf));
+            if (idx >= 0) {
+              if (antiLook && xp.sec > cursorSec) open = true;
+              else {
+                exit = { idx, price: t.exitPrice };
+                open = false;
+              }
+            }
+          } else if (xp.date !== activeDate) {
+            open = false; // exited on another trading day
+          }
+        }
+        if (!entry && !exit) continue;
+        marks.push({ entry, exit, label: open ? (entry ? "未平倉" : null) : closedLabel, open });
+      }
+    }
+    return marks;
+  }, [showTradeMarks, showBacktestMarks, ticks, candles, trades, tf, days, activeDate, mode, viewMode, showAllMarks, cursorSec]);
+
   const hoverIdx = hover ?? candles.length - 1;
   const hoverCandle = hoverIdx >= 0 ? candles[hoverIdx] : undefined;
   const hoverPrevClose =
@@ -1883,6 +1973,37 @@ export function App() {
         </div>
       )}
 
+      {/* Trade marks (manual trading retired: marks come from the Swing backtest) */}
+      <div className="mt-3 flex flex-wrap items-center gap-2" aria-label="交易標記">
+        <button
+          type="button"
+          aria-pressed={showTradeMarks}
+          onClick={() => setShowTradeMarks((v) => !v)}
+          className={`min-h-9 rounded border px-2 text-xs ${showTradeMarks ? "border-[var(--accent)] bg-[var(--surface)] font-semibold text-[var(--text)]" : "border-[var(--border)] bg-transparent text-[var(--dim)] opacity-60"}`}
+        >
+          交易標記
+        </button>
+        <button
+          type="button"
+          aria-pressed={showBacktestMarks}
+          onClick={() => setShowBacktestMarks((v) => !v)}
+          className={`min-h-9 rounded border px-2 text-xs ${showBacktestMarks ? "border-[var(--accent)] bg-[var(--surface)] font-semibold text-[var(--text)]" : "border-[var(--border)] bg-transparent text-[var(--dim)] opacity-60"}`}
+        >
+          回測標記
+        </button>
+        {viewMode === "replay" && (
+          <button
+            type="button"
+            aria-pressed={showAllMarks}
+            onClick={() => setShowAllMarks((v) => !v)}
+            className={`min-h-9 rounded border px-2 text-xs ${showAllMarks ? "border-[var(--accent)] bg-[var(--surface)] font-semibold text-[var(--text)]" : "border-[var(--border)] bg-transparent text-[var(--dim)] opacity-60"}`}
+          >
+            顯示全部標記（重播防偷看已關）
+          </button>
+        )}
+        <span className="text-xs text-[var(--dim)]">標記來源：Swing 訊號回測（開啟頁面自動執行產生），不再提供手動記錄。</span>
+      </div>
+
       {/* Chart */}
       <div className="mt-1">
         {dayQuery.isPending || !ticks ? (
@@ -1901,6 +2022,7 @@ export function App() {
             separator={separator}
             initialVisible={INITIAL_VISIBLE[tf]}
             indicators={indicators}
+            tradeMarks={tradeMarks}
           />
         )}
       </div>
@@ -2023,6 +2145,21 @@ export function App() {
         </div>
       )}
 
+      {/* Backtest report (auto-run results; settings block removed) */}
+      <div className="mt-3">
+        <BacktestPanel
+          days={days.map((d) => ({ date: d.date, contract: d.contract }))}
+          missing={missing}
+          storedTrades={trades}
+          tradesReady={tradesQuery.isSuccess}
+        />
+      </div>
+
+      {/* Trade journal */}
+      <div className="mt-3">
+        <TradeJournal trades={trades} markPrice={live?.last ?? null} />
+      </div>
+
       {/* Recent trades + data notes */}
       <div className="mt-3 grid gap-3 pb-6 lg:grid-cols-[1fr_380px]">
         <div className="flex flex-col gap-3">
@@ -2096,6 +2233,7 @@ export function App() {
             <li>儀表板（主圖角落，位置可選四角、預設右上，可收合）：即時顯示未回補的 Bull FVG／Bear FVG／Bull OB／Bear OB 數量與總數，計數與圖上實際繪製的未回補區間一致，只計已確認（已收 K）區間，隨刻度／日期／重播游標更新。警報（預設關）：僅重播模式下，新 FVG 或新 OB 確認形成時以畫面內 toast 提示（時間、類型、區間價格），不要求瀏覽器通知權限；看盤模式不跳警報。</li>
             <li>訂單流為 tick rule 估算，非真實委託簿資料：來源 TICK 只有成交時間／價格／量，沒有買賣報價（bid/ask）與委託簿，無法得知真實主動買賣方。估算規則：成交價高於前一筆＝主動買、低於＝主動賣、相同＝沿用前一筆方向、當日第一筆為中性（量各半）。Delta＝每根 K 的估算主動買量 − 主動賣量（正紅負綠）；CVD 為 Delta 的連續累計，跨入前一交易日連續計算（與其他指標相同含前日暖機；無前日資料時自當日夜盤開盤起算）。</li>
             <li>Footprint 顯示游標所指（或最新／形成中）K 棒的量價分布：價格以參數設定分組（預設 5 點一階），每階左為估算賣量、右為估算買量，POC 為最大量價格階，單階買或賣量達另一方 3 倍（可調）視為失衡並高亮。大單標記：單筆成交量 ≥ 門檻（預設 50 口）的 tick 在主圖成交價位置打點（估算買方紅、賣方綠，點大小隨量），回放時只顯示游標以前的大單。</li>
+            <li>交易紀錄流水帳：手動記錄已停用，紀錄由 Swing 訊號回測自動產生（來源＝回測）；流水帳為空時，開啟頁面會自動在伺服器端以預設參數（5K／全盤／Period 20 × Multiplier 3.5／1 口／滑價 1 點／每日收盤平倉）跑完一次並寫入，報告直接顯示。每筆交易（方向／口數／進出場時間與價格／合約／備註／來源）存於伺服器資料庫，損益由伺服器統一計算——毛損益點數＝方向 ×（出場 − 進場）× 口數，金額＝點數 × 每點價值（台指期 NT$200）；手續費＝每邊每口費用 × 口數 × 2（預設每邊 50 元）；期交稅＝（進場＋出場成交金額）× 稅率，成交金額＝價格 × 每點價值 × 口數，稅率 0.002%（十萬分之二），進出場各課一次；淨損益＝毛損益 − 手續費 − 期交稅。圖上標記：多單進場為紅色上三角（K 棒下方）、空單進場為綠色下三角（上方），出場為黃色圈叉，進出場以虛線連接並標註淨損益點數／金額；只顯示目前檢視日期範圍內的交易，重播模式預設只顯示游標時間以前的標記（可切換顯示全部）。流水帳支援 CSV 匯出（全部／僅回測）。</li>
             <li>CDP 以前一交易日的高／低／收計算（CDP=(H+L+2C)/4，另有 AH／NH／NL／AL 四檔）；資料第一日（2026-11-12）無前日資料，不畫 CDP。日K刻度的 CDP 以日K本身的前一日高低收計算。</li>
             <li>
               VuManChu Swing Free 來源：{" "}

@@ -29,6 +29,13 @@
       "when": 1797094176332,
       "tag": "0004_add_lazy_load_cache_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797096196062,
+      "tag": "0005_add_trades_journal_table",
+      "breakpoints": true
     }
   ]
 }

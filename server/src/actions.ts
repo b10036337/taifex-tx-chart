@@ -20,6 +20,7 @@ import { asc, eq } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { SeedContracts } from "@space/privileged";
 import * as schema from "./schema";
+import { DEFAULT_BACKTEST_PARAMS, runServerBacktest } from "./backtest";
 
 // Public Google Drive folder "TaifexRPT" (root). Year subfolders are found
 // by name (e.g. "2026") at load time, so a new year is picked up on its own.
@@ -124,6 +125,196 @@ const exportResponse = z.object({
 });
 
 const okResponse = z.object({ ok: z.literal(true) });
+
+// ---- Trade journal ---------------------------------------------------------
+// PnL is computed HERE, never trusted from the client:
+//   dirSign = +1 long / −1 short
+//   gross_pnl_points = dirSign × (exit − entry) × qty
+//   gross_pnl_twd    = gross_pnl_points × point_value (TX default NT$200)
+//   fees_twd         = fee_per_side × qty × 2 (entry + exit sides)
+//   tax_twd          = (entry_price + exit_price) × point_value × qty × tax_rate
+//                      (transaction tax is levied on each side's turnover)
+//   net_pnl_twd      = gross_pnl_twd − fees_twd − tax_twd
+// Open trades (no exit) keep every PnL field null; the UI derives floating
+// PnL from the live / replay-cursor price.
+
+const isoTimeArg = z
+  .string()
+  .min(16)
+  .max(40)
+  .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/, {
+    message: "時間需為含時區的 ISO 8601 格式",
+  })
+  .refine((v) => !Number.isNaN(Date.parse(v)), { message: "時間格式不正確" });
+
+const tradeInput = z
+  .object({
+    symbol: z.string().trim().min(1).max(10).default("TX"),
+    contract: z.string().trim().min(1, { message: "合約不可空白" }).max(12),
+    side: z.enum(["long", "short"]),
+    qty: z.number().int().min(1).max(1000),
+    entryTime: isoTimeArg,
+    entryPrice: z.number().positive().max(1_000_000),
+    exitTime: isoTimeArg.nullable().optional(),
+    exitPrice: z.number().positive().max(1_000_000).nullable().optional(),
+    pointValue: z.number().positive().max(100_000).default(200),
+    feePerSide: z.number().min(0).max(100_000).default(50),
+    taxRate: z.number().min(0).max(0.1).default(0.00002),
+    note: z.string().max(500).default(""),
+    source: z.enum(["manual", "replay", "backtest"]).default("manual"),
+  })
+  .refine((v) => (v.exitTime == null) === (v.exitPrice == null), {
+    message: "出場時間與出場價格必須同時填寫或同時留空（未平倉）",
+  })
+  .refine((v) => v.exitTime == null || Date.parse(v.exitTime) >= Date.parse(v.entryTime), {
+    message: "出場時間不可早於進場時間",
+  });
+
+type TradeInput = z.infer<typeof tradeInput>;
+
+const tradeItem = z.object({
+  id: z.number(),
+  symbol: z.string(),
+  contract: z.string(),
+  side: z.enum(["long", "short"]),
+  qty: z.number(),
+  entryTime: z.string(),
+  entryPrice: z.number(),
+  exitTime: z.string().nullable(),
+  exitPrice: z.number().nullable(),
+  pointValue: z.number(),
+  feePerSide: z.number(),
+  taxRate: z.number(),
+  grossPnlPoints: z.number().nullable(),
+  grossPnlTwd: z.number().nullable(),
+  feesTwd: z.number().nullable(),
+  taxTwd: z.number().nullable(),
+  netPnlTwd: z.number().nullable(),
+  note: z.string(),
+  source: z.enum(["manual", "replay", "backtest"]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+const tradeListResponse = z.object({ trades: z.array(tradeItem) });
+const tradeResponse = z.object({ trade: tradeItem });
+
+const importCsvResponse = z.object({
+  imported: z.number(),
+  failed: z.number(),
+  errors: z.array(z.string()),
+});
+
+const ensureBacktestResponse = z.object({
+  ran: z.boolean(), // true when this call executed the default backtest
+  existing: z.number(), // backtest rows already present (ran=false reason)
+  saved: z.number(), // trades written by this call
+  dayCount: z.number(),
+  candleCount: z.number().nullable(),
+  warmupCandles: z.number().nullable(),
+  signalCount: z.number().nullable(),
+  fromDate: z.string().nullable(),
+  toDate: z.string().nullable(),
+  period: z.number(),
+  multiplier: z.number(),
+});
+
+const round2 = (v: number) => Math.round(v * 100) / 100;
+
+function computeTradePnl(t: TradeInput): {
+  grossPnlPoints: number | null;
+  grossPnlTwd: number | null;
+  feesTwd: number | null;
+  taxTwd: number | null;
+  netPnlTwd: number | null;
+} {
+  if (t.exitTime == null || t.exitPrice == null) {
+    return { grossPnlPoints: null, grossPnlTwd: null, feesTwd: null, taxTwd: null, netPnlTwd: null };
+  }
+  const dirSign = t.side === "long" ? 1 : -1;
+  const grossPnlPoints = dirSign * (t.exitPrice - t.entryPrice) * t.qty;
+  const grossPnlTwd = grossPnlPoints * t.pointValue;
+  const feesTwd = t.feePerSide * t.qty * 2;
+  const taxTwd =
+    (t.entryPrice + t.exitPrice) * t.pointValue * t.qty * t.taxRate;
+  return {
+    grossPnlPoints,
+    grossPnlTwd: round2(grossPnlTwd),
+    feesTwd: round2(feesTwd),
+    taxTwd: round2(taxTwd),
+    netPnlTwd: round2(grossPnlTwd - feesTwd - taxTwd),
+  };
+}
+
+type TradeRow = typeof schema.trades.$inferSelect;
+
+function tradeRowToItem(r: TradeRow): z.infer<typeof tradeItem> {
+  return {
+    id: r.id,
+    symbol: r.symbol,
+    contract: r.contract,
+    side: r.side,
+    qty: r.qty,
+    entryTime: r.entryTime,
+    entryPrice: r.entryPrice,
+    exitTime: r.exitTime,
+    exitPrice: r.exitPrice,
+    pointValue: r.pointValue,
+    feePerSide: r.feePerSide,
+    taxRate: r.taxRate,
+    grossPnlPoints: r.grossPnlPoints,
+    grossPnlTwd: r.grossPnlTwd,
+    feesTwd: r.feesTwd,
+    taxTwd: r.taxTwd,
+    netPnlTwd: r.netPnlTwd,
+    note: r.note,
+    source: r.source,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+// Minimal RFC-4180 CSV parser: quoted fields, embedded commas/quotes/newlines.
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  const src = text.replace(/^\uFEFF/, "");
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i] ?? "";
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && src[i + 1] === "\n") i++;
+      row.push(field);
+      field = "";
+      rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.length > 1 || (r[0] ?? "").trim() !== "");
+}
 
 type SeedDay = {
   date: string;
@@ -811,6 +1002,357 @@ export const Actions = {
       ]);
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  listTrades: defineAction({
+    description:
+      "Returns every trade-journal row ordered by entry time, with the server-computed PnL breakdown (null PnL fields while a trade is open). This is the record set the future backtest will read and write (source=backtest).",
+    request: z.object({}),
+    response: tradeListResponse,
+    handler: async (ctx): Promise<z.infer<typeof tradeListResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.trades)
+        .orderBy(asc(schema.trades.entryTime), asc(schema.trades.id));
+      return { trades: rows.map(tradeRowToItem) };
+    },
+  }),
+
+  createTrade: defineAction({
+    description:
+      "Creates one trade-journal row; PnL (gross points/TWD, fees, futures transaction tax, net) is computed server-side from entry/exit, qty, point value, fee per side and tax rate. Omit exitTime/exitPrice for an open trade.",
+    request: tradeInput,
+    response: tradeResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof tradeResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const pnl = computeTradePnl(args);
+      const now = new Date().toISOString();
+      const [row] = await db
+        .insert(schema.trades)
+        .values({
+          symbol: args.symbol,
+          contract: args.contract,
+          side: args.side,
+          qty: args.qty,
+          entryTime: args.entryTime,
+          entryPrice: args.entryPrice,
+          exitTime: args.exitTime ?? null,
+          exitPrice: args.exitPrice ?? null,
+          pointValue: args.pointValue,
+          feePerSide: args.feePerSide,
+          taxRate: args.taxRate,
+          ...pnl,
+          note: args.note,
+          source: args.source,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      if (!row) throw new Error("交易紀錄建立失敗");
+      ctx.invalidateQueries();
+      return { trade: tradeRowToItem(row) };
+    },
+  }),
+
+  updateTrade: defineAction({
+    description:
+      "Replaces one trade-journal row's editable fields (including closing an open trade by setting exitTime/exitPrice) and recomputes its PnL server-side.",
+    request: tradeInput.extend({ id: z.number().int().positive() }),
+    response: tradeResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof tradeResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const pnl = computeTradePnl(args);
+      const [row] = await db
+        .update(schema.trades)
+        .set({
+          symbol: args.symbol,
+          contract: args.contract,
+          side: args.side,
+          qty: args.qty,
+          entryTime: args.entryTime,
+          entryPrice: args.entryPrice,
+          exitTime: args.exitTime ?? null,
+          exitPrice: args.exitPrice ?? null,
+          pointValue: args.pointValue,
+          feePerSide: args.feePerSide,
+          taxRate: args.taxRate,
+          ...pnl,
+          note: args.note,
+          source: args.source,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(schema.trades.id, args.id))
+        .returning();
+      if (!row) throw new Error(`找不到交易紀錄 #${args.id}`);
+      ctx.invalidateQueries();
+      return { trade: tradeRowToItem(row) };
+    },
+  }),
+
+  deleteTrade: defineAction({
+    description: "Deletes one trade-journal row by id.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.trades).where(eq(schema.trades.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  saveBacktestTrades: defineAction({
+    description:
+      "Replaces ALL previous backtest trades (source=backtest) with a fresh Swing-signal backtest result set; manual and replay rows are untouched. Each trade's PnL is recomputed server-side with the same formula as manual trades. An empty trades array simply clears the previous backtest rows.",
+    request: z.object({ trades: z.array(tradeInput).max(5000) }),
+    response: z.object({ saved: z.number(), cleared: z.number() }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ saved: number; cleared: number }> => {
+      const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select({ id: schema.trades.id })
+        .from(schema.trades)
+        .where(eq(schema.trades.source, "backtest"));
+      const now = new Date().toISOString();
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.trades).where(eq(schema.trades.source, "backtest")),
+      ];
+      for (const t of args.trades) {
+        statements.push(
+          db.insert(schema.trades).values({
+            symbol: t.symbol,
+            contract: t.contract,
+            side: t.side,
+            qty: t.qty,
+            entryTime: t.entryTime,
+            entryPrice: t.entryPrice,
+            exitTime: t.exitTime ?? null,
+            exitPrice: t.exitPrice ?? null,
+            pointValue: t.pointValue,
+            feePerSide: t.feePerSide,
+            taxRate: t.taxRate,
+            ...computeTradePnl(t),
+            note: t.note,
+            source: "backtest",
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { saved: args.trades.length, cleared: existing.length };
+    },
+  }),
+
+  ensureDefaultBacktest: defineAction({
+    description:
+      "Runs the default Swing-signal backtest (5K / 全盤 / all cached days / Period 20 × Multiplier 3.5 / 1 口 / 滑價 1 點 / 每日收盤平倉） on the server and writes the trades to the journal (source=backtest), but ONLY when the journal has no backtest rows yet; otherwise it is a no-op reporting the existing count. This replaces the old browser-side auto-run, which never completed in production and left the journal empty.",
+    request: z.object({}),
+    response: ensureBacktestResponse,
+    handler: async (ctx): Promise<z.infer<typeof ensureBacktestResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const params = DEFAULT_BACKTEST_PARAMS;
+      const base = { period: params.period, multiplier: params.multiplier };
+      const existing = await db
+        .select({ id: schema.trades.id })
+        .from(schema.trades)
+        .where(eq(schema.trades.source, "backtest"));
+      if (existing.length > 0) {
+        return {
+          ran: false,
+          existing: existing.length,
+          saved: 0,
+          dayCount: 0,
+          candleCount: null,
+          warmupCandles: null,
+          signalCount: null,
+          fromDate: null,
+          toDate: null,
+          ...base,
+        };
+      }
+      const days = await db
+        .select()
+        .from(schema.tradingDays)
+        .orderBy(asc(schema.tradingDays.date));
+      if (days.length === 0) {
+        return {
+          ran: false,
+          existing: 0,
+          saved: 0,
+          dayCount: 0,
+          candleCount: null,
+          warmupCandles: null,
+          signalCount: null,
+          fromDate: null,
+          toDate: null,
+          ...base,
+        };
+      }
+      const tickRows = await db.select().from(schema.dayTicks);
+      const payloadByDate = new Map(tickRows.map((r) => [r.date, r.payload]));
+      const inputs = days
+        .map((d) => {
+          const payload = payloadByDate.get(d.date);
+          return payload
+            ? { date: d.date, contract: d.contract, startPrice: d.startPrice, payload }
+            : null;
+        })
+        .filter((x): x is NonNullable<typeof x> => x != null);
+      const result = runServerBacktest(inputs, params);
+      const now = new Date().toISOString();
+      if (result.trades.length > 0) {
+        const statements: BatchItem<"sqlite">[] = result.trades.map((t) => {
+          const input: TradeInput = {
+            symbol: "TX",
+            contract: t.contract,
+            side: t.side,
+            qty: t.qty,
+            entryTime: t.entryTime,
+            entryPrice: t.entryPrice,
+            exitTime: t.exitTime,
+            exitPrice: t.exitPrice,
+            pointValue: params.pointValue,
+            feePerSide: params.feePerSide,
+            taxRate: params.taxRate,
+            note: t.note.slice(0, 500),
+            source: "backtest",
+          };
+          return db.insert(schema.trades).values({
+            symbol: input.symbol,
+            contract: input.contract,
+            side: input.side,
+            qty: input.qty,
+            entryTime: input.entryTime,
+            entryPrice: input.entryPrice,
+            exitTime: input.exitTime,
+            exitPrice: input.exitPrice,
+            pointValue: input.pointValue,
+            feePerSide: input.feePerSide,
+            taxRate: input.taxRate,
+            ...computeTradePnl(input),
+            note: input.note,
+            source: "backtest",
+            createdAt: now,
+            updatedAt: now,
+          });
+        });
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      ctx.invalidateQueries();
+      return {
+        ran: true,
+        existing: 0,
+        saved: result.trades.length,
+        dayCount: inputs.length,
+        candleCount: result.candleCount,
+        warmupCandles: result.warmupCandles,
+        signalCount: result.signalCount,
+        fromDate: inputs[0]?.date ?? null,
+        toDate: inputs[inputs.length - 1]?.date ?? null,
+        ...base,
+      };
+    },
+  }),
+
+  importTradesCsv: defineAction({
+    description:
+      "Imports trade-journal rows from CSV text in the export format (header row required). Each row is validated and its PnL recomputed server-side; returns how many rows were imported and how many failed, with per-row error messages. Imported rows get new ids.",
+    request: z.object({ csv: z.string().min(1).max(2_000_000) }),
+    response: importCsvResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof importCsvResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const rows = parseCsv(args.csv);
+      const header = (rows[0] ?? []).map((h) => h.trim());
+      const col = (name: string) => header.indexOf(name);
+      const required = ["contract", "side", "qty", "entry_time", "entry_price"];
+      for (const name of required) {
+        if (col(name) < 0) {
+          return { imported: 0, failed: 0, errors: [`CSV 缺少必要欄位：${name}（需與匯出格式相同的表頭）`] };
+        }
+      }
+      const get = (r: string[], name: string): string => {
+        const i = col(name);
+        return i >= 0 ? (r[i] ?? "").trim() : "";
+      };
+      const num = (r: string[], name: string): number | undefined => {
+        const v = get(r, name);
+        if (v === "") return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      let imported = 0;
+      let failed = 0;
+      const errors: string[] = [];
+      const now = new Date().toISOString();
+      const statements: BatchItem<"sqlite">[] = [];
+      for (let ri = 1; ri < rows.length; ri++) {
+        const r = rows[ri] ?? [];
+        const lineNo = ri + 1;
+        const exitTime = get(r, "exit_time");
+        const exitPrice = num(r, "exit_price");
+        const candidate = {
+          symbol: get(r, "symbol") || "TX",
+          contract: get(r, "contract"),
+          side: get(r, "side"),
+          qty: num(r, "qty"),
+          entryTime: get(r, "entry_time"),
+          entryPrice: num(r, "entry_price"),
+          exitTime: exitTime === "" ? null : exitTime,
+          exitPrice: exitPrice ?? null,
+          pointValue: num(r, "point_value") ?? 200,
+          feePerSide: num(r, "fee_per_side") ?? 50,
+          taxRate: num(r, "tax_rate") ?? 0.00002,
+          note: get(r, "note"),
+          source: ["manual", "replay", "backtest"].includes(get(r, "source"))
+            ? get(r, "source")
+            : "manual",
+        };
+        const parsed = tradeInput.safeParse(candidate);
+        if (!parsed.success) {
+          failed++;
+          if (errors.length < 20) {
+            const issue = parsed.error.issues[0];
+            errors.push(`第 ${lineNo} 行：${issue ? `${issue.path.join(".")} ${issue.message}` : "格式不正確"}`);
+          }
+          continue;
+        }
+        const t = parsed.data;
+        statements.push(
+          db.insert(schema.trades).values({
+            symbol: t.symbol,
+            contract: t.contract,
+            side: t.side,
+            qty: t.qty,
+            entryTime: t.entryTime,
+            entryPrice: t.entryPrice,
+            exitTime: t.exitTime ?? null,
+            exitPrice: t.exitPrice ?? null,
+            pointValue: t.pointValue,
+            feePerSide: t.feePerSide,
+            taxRate: t.taxRate,
+            ...computeTradePnl(t),
+            note: t.note,
+            source: t.source,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        imported++;
+      }
+      if (statements.length > 0) {
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      if (imported > 0) ctx.invalidateQueries();
+      return { imported, failed, errors };
     },
   }),
 } satisfies ActionsModule;

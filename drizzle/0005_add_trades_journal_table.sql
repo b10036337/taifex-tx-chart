@@ -1,0 +1,23 @@
+CREATE TABLE `trades` (
+	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+	`symbol` text DEFAULT 'TX' NOT NULL,
+	`contract` text NOT NULL,
+	`side` text NOT NULL,
+	`qty` integer NOT NULL,
+	`entry_time` text NOT NULL,
+	`entry_price` real NOT NULL,
+	`exit_time` text,
+	`exit_price` real,
+	`point_value` real DEFAULT 200 NOT NULL,
+	`fee_per_side` real DEFAULT 50 NOT NULL,
+	`tax_rate` real DEFAULT 0.00002 NOT NULL,
+	`gross_pnl_points` real,
+	`gross_pnl_twd` real,
+	`fees_twd` real,
+	`tax_twd` real,
+	`net_pnl_twd` real,
+	`note` text DEFAULT '' NOT NULL,
+	`source` text DEFAULT 'manual' NOT NULL,
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL
+);

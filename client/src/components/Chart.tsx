@@ -72,6 +72,15 @@ export interface BigOrderMark {
   dir: number; // tick-rule direction: 1 buy, -1 sell, 0 neutral
 }
 
+/** One trade-journal round trip mapped onto the visible candles. */
+export interface TradeMark {
+  entry: { idx: number; price: number; side: "long" | "short" } | null;
+  exit: { idx: number; price: number } | null;
+  /** Net PnL label drawn by the exit point (or the entry point while open). */
+  label: string | null;
+  open: boolean;
+}
+
 export interface IndicatorData {
   bollinger: BollingerResult | null;
   cdp: (CdpLevels | null)[] | null;
@@ -98,6 +107,7 @@ interface ChartProps {
   separator: { index: number; leftLabel: string; rightLabel: string } | null;
   initialVisible: number;
   indicators: IndicatorData;
+  tradeMarks?: TradeMark[];
 }
 
 interface Size {
@@ -117,6 +127,7 @@ export function Chart({
   separator,
   initialVisible,
   indicators,
+  tradeMarks,
 }: ChartProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -243,6 +254,15 @@ export function Chart({
         if (z.startIdx >= end || zEnd < startIdx) continue;
         if (z.top > hi) hi = z.top;
         if (z.bottom < lo) lo = z.bottom;
+      }
+    }
+    if (tradeMarks) {
+      for (const t of tradeMarks) {
+        for (const pt of [t.entry, t.exit]) {
+          if (!pt || pt.idx < startIdx || pt.idx >= end) continue;
+          if (pt.price > hi) hi = pt.price;
+          if (pt.price < lo) lo = pt.price;
+        }
       }
     }
     if (!isFinite(lo) || !isFinite(hi)) return;
@@ -612,6 +632,73 @@ export function Chart({
               : "rgba(139,152,169,0.75)";
         ctx.fill();
       }
+    }
+
+    // Trade-journal marks: entry triangle (long = red up-triangle below the
+    // candle, short = green down-triangle above it), exit as a circled X,
+    // a dashed connector between entry and exit, and the net-PnL label.
+    if (tradeMarks) {
+      ctx.font = "bold 10px ui-monospace, SFMono-Regular, Consolas, monospace";
+      for (const t of tradeMarks) {
+        const e = t.entry && t.entry.idx >= startIdx && t.entry.idx < end ? t.entry : null;
+        const x = t.exit && t.exit.idx >= startIdx && t.exit.idx < end ? t.exit : null;
+        if (e && x) {
+          const profit = t.label != null && !t.label.startsWith("-");
+          ctx.strokeStyle = profit ? "rgba(232,69,44,0.65)" : "rgba(31,170,107,0.65)";
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(xOf(e.idx), yOf(e.price));
+          ctx.lineTo(xOf(x.idx), yOf(x.price));
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        if (e) {
+          const c = candles[e.idx];
+          const ex = xOf(e.idx);
+          ctx.fillStyle = e.side === "long" ? UP : DOWN;
+          ctx.beginPath();
+          if (e.side === "long") {
+            const yTip = yOf(c ? c.low : e.price) + 5;
+            ctx.moveTo(ex, yTip);
+            ctx.lineTo(ex - 6, yTip + 9);
+            ctx.lineTo(ex + 6, yTip + 9);
+          } else {
+            const yTip = yOf(c ? c.high : e.price) - 5;
+            ctx.moveTo(ex, yTip);
+            ctx.lineTo(ex - 6, yTip - 9);
+            ctx.lineTo(ex + 6, yTip - 9);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        if (x) {
+          const xx = xOf(x.idx);
+          const xy = yOf(x.price);
+          ctx.strokeStyle = AMBER;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(xx, xy, 6, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(xx - 3.4, xy - 3.4);
+          ctx.lineTo(xx + 3.4, xy + 3.4);
+          ctx.moveTo(xx + 3.4, xy - 3.4);
+          ctx.lineTo(xx - 3.4, xy + 3.4);
+          ctx.stroke();
+          ctx.lineWidth = 1;
+        }
+        if (t.label) {
+          const anchor = x ?? e;
+          if (anchor) {
+            const lx = xOf(anchor.idx);
+            const ly = yOf(anchor.price);
+            ctx.fillStyle = t.label.startsWith("-") ? DOWN : UP;
+            ctx.textAlign = lx > plotW - 130 ? "right" : "left";
+            ctx.fillText(t.label, lx + (ctx.textAlign === "left" ? 9 : -9), ly - 12);
+          }
+        }
+      }
+      ctx.font = "11px ui-monospace, SFMono-Regular, Consolas, monospace";
     }
 
     // Live price line.

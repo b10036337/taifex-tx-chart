@@ -1,6 +1,6 @@
 # 台指期 K 棒看盤介面（TX 近月 TICK 看盤／回放）
 
-台指期（TX）近月合約的專業 K 棒看盤介面，具備**看盤模式**與 **TICK 重播模式**雙模式。資料採**按需讀取＋三層快取**：選到哪一天才載入哪一天，讀過的日期存入本地快取，下次直接使用。
+台指期（TX）近月合約的專業 K 棒看盤介面，具備**看盤模式**與 **TICK 重播模式**雙模式，並內建 **VuManChu Swing 訊號回測**：開啟介面即直接顯示已跑好的回測報告與逐筆交易流水帳，不需現場執行。資料採**按需讀取＋三層快取**：選到哪一天才載入哪一天，讀過的日期存入本地快取，下次直接使用。
 
 > 這是 Muse web artifact（TypeScript space，slug：`tai-zhi-qi-k-bang-kan-pan-jie-mian`）的原始碼備份。本 repo 已改為 **public**。TICK 資料快取以 `data/tx/` 形式存放在本 repo（格式見下方「GitHub 資料快取格式」）；介面執行時的資料庫（`app.db`）不納入備份。
 
@@ -9,6 +9,16 @@
 - **看盤模式（預設）**：開啟即顯示所選交易日的完整 K 棒與指標（全日開高低收），不自動重播，可自由縮放、平移、切換刻度看盤。
 - **重播模式**：從所選交易日第一筆 tick 開始回放，當前 K 棒隨每一筆成交即時變動，歷史 K 棒完整顯示、當日未來走勢不偷看（anti-lookahead）；播放／暫停、速度 x10／x60／x300／x1000、逐筆前進、跳下一分鐘、跳夜盤開盤／日盤開盤／收盤、進度滑桿拖曳；長時間無成交區間（含 05:00→08:45 盤間休息）自動壓縮，不會空等。
 - 兩種模式來回切換**不重置**日期、時間刻度、盤別與指標設定，也不重新載入資料。
+
+## Swing 訊號回測與交易流水帳
+
+交易進出**完全由 VuManChu Swing 訊號以 TICK 層級執行**，沒有手動交易介面（手動輸入表單、快速記錄、圖上平倉按鈕皆已移除）。
+
+- **開啟即顯示**：預設回測在**伺服器端**執行（`ensureDefaultBacktest` action，引擎為 `server/src/backtest.ts`，與前端 `client/src/lib/backtest.ts` 同邏輯）。流水帳中尚無回測紀錄時，開啟介面會自動以預設參數（5K／全盤／Swing Period 20 × Multiplier 3.5／1 口／滑價 1 點／每日收盤平倉／無停損停利）跑完並寫入，報告直接展開顯示；已有紀錄時不重跑，報告由已存交易列重建。自動執行失敗會顯示狀態與「重新嘗試」按鈕，不靜默失敗。
+- **執行規則（無未來函數）**：訊號於 K 棒收盤確認 → 下一根 K 的第一筆 tick 成交（±不利滑價）；反向訊號同價平倉兼反手（always-in）；停損／停利逐 tick 檢查；每日最後一筆 tick 強制平倉（可關）；回測範圍結束時以最後一筆 tick 平倉。
+- **回測報告**（`client/src/components/BacktestPanel.tsx`，報告專用、無參數設定區塊）：總淨損益、筆數、勝率、平均獲利／虧損、獲利因子、最大回撤（金額與 %）、最大連續虧損、平均持倉時間、多空分拆、每日損益、權益曲線、參數快照，以及範圍內的換月（2026-11-19 202611→202612）與缺失日（2026-11-23）註記。
+- **交易紀錄流水帳**（`client/src/components/TradeJournal.tsx`）：以**表格**逐筆顯示每一筆交易——進場時間／出場時間（完整 `YYYY-MM-DD HH:MM:SS`，非整天合計）、持倉時長、方向、合約、口數、進場價、出場價、損益點數、淨損益（紅正綠負）、出場原因／備註、來源；表頭固定、手機可橫向捲動。提供篩選與 CSV 匯出（含僅匯出回測紀錄）與刪除（清理用）。彙總統計只放在回測報告，流水帳不重複顯示統計區塊。
+- **損益計算僅由伺服器端**（`computeTradePnl`）：毛損益點數 = 方向 ×（出場 − 進場）× 口數；毛損益金額 = 點數 × 每點價值（TX 預設 NT$200）；手續費 = 每邊費用 × 口數 × 2（預設 50 元）；期交稅 =（進場價 + 出場價）× 每點價值 × 口數 × 稅率（預設 0.002%）；淨損益 = 毛損益 − 手續費 − 稅。重新執行回測會先清除全部舊回測列再寫入新結果，不累積殘留。
 
 ## 資料讀取：按需三層快取
 
@@ -30,6 +40,7 @@
 - **盤別切換**：全盤（夜盤＋日盤）／僅日盤，圖上有夜盤／日盤分隔標示
 - **圖表**：成交量副圖、MA5／MA10／MA20 均線開關、十字游標 OHLC 資訊列、最新價虛線、滾輪縮放與拖曳平移、日K 合約換月分隔標示
 - **最近成交明細**：游標當下最近 22 筆成交（時間／價格／量，台股紅漲綠跌）
+- **交易標記**：流水帳交易的進／出場點標示於圖上（重播模式預設只顯示游標以前的標記，可開「顯示全部標記」）
 - **快取面板**：已快取天數、待寫回 GitHub 清單、載入失敗紀錄
 
 ## 技術指標
@@ -70,6 +81,7 @@
 | 儀表板 | 位置右上 |
 | Footprint | 價格分組 5 點一階、失衡倍數 3 倍 |
 | 大單標記 | 門檻 50 口 |
+| Swing 回測（預設） | 5K／全盤／1 口／滑價 1 點／每日平倉開／停損停利關／每點 NT$200／手續費每邊 50／稅率 0.002% |
 
 **VuManChu 來源註明**：[VuManChu Swing Free](https://www.tradingview.com/script/q23anHmP-VuManChu-Swing-Free/)（TradingView）。該腳本本質為 DonovanWall 的舊版 **Range Filter**（MPL 開源），VuManChu 以「VuManChu Swing」之名發布；本專案依原邏輯自行實作（`client/src/lib/market.ts` 的 `vuManChuSwing`），未複製其程式碼。
 
@@ -118,6 +130,10 @@ DB 快取（`day_ticks.payload`）與前端傳輸採 delta 編碼 JSON：`{ dt[]
 | `exportPendingDay` | 產生待寫回日期的 `data/tx/<日期>.json` 與更新後 `index.json` 內容 |
 | `markPushed` | 使用者確認已 push 後清除待寫回標記 |
 | `deleteCachedDay` | 刪除單日 DB 快取（維修／測試用，GitHub 與 Drive 副本不受影響） |
+| `listTrades` | 流水帳交易列（依進場時間排序，含伺服器計算的損益欄位） |
+| `saveBacktestTrades` | 清除全部舊回測列並寫入新回測結果（損益伺服器重算） |
+| `ensureDefaultBacktest` | 無回測紀錄時在伺服器端跑預設回測並寫入；已有紀錄則直接回報（開啟即顯示的關鍵） |
+| `deleteTrade` | 刪除單筆流水帳紀錄（清理用） |
 
 ## 執行方式
 
@@ -139,16 +155,20 @@ bun run build       # 產生 client/dist 與 server/dist（完整執行仍需 Mu
 
 ```
 client/            前端（React 19 + TanStack Query + Tailwind CSS v4）
-  src/App.tsx      主畫面：模式切換、日期選擇器、報價列、工具列、回放控制、成交明細、Footprint、快取面板、資料說明
-  src/components/Chart.tsx   Canvas K 線圖（主圖／量圖／Delta／KD／MACD／RSI 副圖、指標疊加、FVG／OB 區間、儀表板）
+  src/App.tsx      主畫面：模式切換、日期選擇器、報價列、工具列、回放控制、成交明細、Footprint、快取面板、資料說明、回測報告與流水帳區
+  src/components/Chart.tsx   Canvas K 線圖（主圖／量圖／Delta／KD／MACD／RSI 副圖、指標疊加、FVG／OB 區間、儀表板、交易標記）
+  src/components/BacktestPanel.tsx   Swing 回測報告（開啟自動載入／伺服器端預設回測、統計、每日損益、權益曲線）
+  src/components/TradeJournal.tsx    交易紀錄流水帳（表格逐筆完整時間、篩選、CSV 匯出、刪除）
   src/lib/market.ts          tick 解碼、K 棒聚合、指標計算（KD/MACD/RSI/布林/CDP/VuManChu/ATR/FVG/OB/訂單流/Footprint）
+  src/lib/backtest.ts        前端回測引擎（與 server/src/backtest.ts 同邏輯，供自訂參數重跑）
   src/api.ts       typed actions client
 server/
-  src/actions.ts   seedData / getDataset / getDayTicks / loadDay / loadDayFromDrive / importGithubDay / reportGithubMiss / getLoadState / getCacheStatus / exportPendingDay / markPushed / deleteCachedDay
-  src/schema.ts    Drizzle schema（trading_days / day_ticks / dataset_meta / day_cache_meta / load_failures / load_state / sync_runs）
+  src/actions.ts   seedData / getDataset / getDayTicks / loadDay / loadDayFromDrive / importGithubDay / reportGithubMiss / getLoadState / getCacheStatus / exportPendingDay / markPushed / deleteCachedDay / listTrades / saveBacktestTrades / ensureDefaultBacktest / deleteTrade 等
+  src/backtest.ts  伺服器端回測引擎（decode／聚合／VuManChu Swing／TICK 進出執行）
+  src/schema.ts    Drizzle schema（trading_days / day_ticks / dataset_meta / day_cache_meta / load_failures / load_state / sync_runs / trades）
   src/privileged.ts  seed 解壓、GitHub／Drive 讀檔與編解碼的 privileged handlers
   src/seed-data.ts   seed payload（備份中為 placeholder，見上）
-drizzle/           SQL migrations
+drizzle/           SQL migrations（0001~0005，0005 為 trades 流水帳表）
 data/tx/           TICK 資料快取（varint+base64 JSON，每日一檔 + index.json）
 tools/process.py   Taifex 原始檔 → compact JSON 的資料處理程式
 DATA-PLAN.md       資料來源、驗證紀錄與設計決策
