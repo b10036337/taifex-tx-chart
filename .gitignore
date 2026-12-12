@@ -1,0 +1,22 @@
+# Dependencies & build output
+node_modules/
+client/dist/
+client/dist-cvm/
+server/dist/
+.space-build/
+.space-build-cvm/
+*.tsbuildinfo
+
+# Platform database & runtime files (tick data lives here after seeding)
+app.db
+app.db-shm
+app.db-wal
+audits/
+.harness/
+
+# Tick dataset body — see README.md「資料檔位置與格式」
+tx_near_month*.json
+
+# Secrets
+.env
+.env.*

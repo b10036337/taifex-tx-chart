@@ -1,0 +1,8 @@
+{
+  "description": "台指期近月 TICK 資料的專業 K 棒看盤與回放介面，可切換日K、60K、5K、1K 並逐筆回放成交。",
+  "entry": "client/dist/index.html",
+  "name": "台指期 K 棒看盤介面",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "tai-zhi-qi-k-bang-kan-pan-jie-mian"
+}
