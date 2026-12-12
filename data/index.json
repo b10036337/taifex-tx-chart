@@ -1,0 +1,139 @@
+{
+ "symbol": "TX",
+ "name": "台指期近月",
+ "format": "per-day JSON; data is base64 of varint stream per tick: dt seconds since previous tick (first tick: seconds since previous calendar day 15:00), dp zigzag price change (first: from start_price), vol contracts",
+ "days": [
+  {
+   "date": "2026-11-12",
+   "contract": "202611",
+   "tick_count": 102294,
+   "path": "data/tx/2026-11-12.json"
+  },
+  {
+   "date": "2026-11-13",
+   "contract": "202611",
+   "tick_count": 126502,
+   "path": "data/tx/2026-11-13.json"
+  },
+  {
+   "date": "2026-11-16",
+   "contract": "202611",
+   "tick_count": 141884,
+   "path": "data/tx/2026-11-16.json"
+  },
+  {
+   "date": "2026-11-17",
+   "contract": "202611",
+   "tick_count": 137237,
+   "path": "data/tx/2026-11-17.json"
+  },
+  {
+   "date": "2026-11-18",
+   "contract": "202611",
+   "tick_count": 66452,
+   "path": "data/tx/2026-11-18.json"
+  },
+  {
+   "date": "2026-11-19",
+   "contract": "202612",
+   "tick_count": 137879,
+   "path": "data/tx/2026-11-19.json"
+  },
+  {
+   "date": "2026-11-20",
+   "contract": "202612",
+   "tick_count": 148547,
+   "path": "data/tx/2026-11-20.json"
+  },
+  {
+   "date": "2026-11-24",
+   "contract": "202612",
+   "tick_count": 76584,
+   "path": "data/tx/2026-11-24.json"
+  },
+  {
+   "date": "2026-11-25",
+   "contract": "202612",
+   "tick_count": 177931,
+   "path": "data/tx/2026-11-25.json"
+  },
+  {
+   "date": "2026-11-26",
+   "contract": "202612",
+   "tick_count": 128154,
+   "path": "data/tx/2026-11-26.json"
+  },
+  {
+   "date": "2026-11-27",
+   "contract": "202612",
+   "tick_count": 68618,
+   "path": "data/tx/2026-11-27.json"
+  },
+  {
+   "date": "2026-11-30",
+   "contract": "202612",
+   "tick_count": 91394,
+   "path": "data/tx/2026-11-30.json"
+  },
+  {
+   "date": "2026-12-01",
+   "contract": "202612",
+   "tick_count": 80850,
+   "path": "data/tx/2026-12-01.json"
+  },
+  {
+   "date": "2026-12-02",
+   "contract": "202612",
+   "tick_count": 88645,
+   "path": "data/tx/2026-12-02.json"
+  },
+  {
+   "date": "2026-12-03",
+   "contract": "202612",
+   "tick_count": 74022,
+   "path": "data/tx/2026-12-03.json"
+  },
+  {
+   "date": "2026-12-04",
+   "contract": "202612",
+   "tick_count": 104817,
+   "path": "data/tx/2026-12-04.json"
+  },
+  {
+   "date": "2026-12-07",
+   "contract": "202612",
+   "tick_count": 105688,
+   "path": "data/tx/2026-12-07.json"
+  },
+  {
+   "date": "2026-12-08",
+   "contract": "202612",
+   "tick_count": 79232,
+   "path": "data/tx/2026-12-08.json"
+  },
+  {
+   "date": "2026-12-09",
+   "contract": "202612",
+   "tick_count": 72766,
+   "path": "data/tx/2026-12-09.json"
+  },
+  {
+   "date": "2026-12-10",
+   "contract": "202612",
+   "tick_count": 87588,
+   "path": "data/tx/2026-12-10.json"
+  },
+  {
+   "date": "2026-12-11",
+   "contract": "202612",
+   "tick_count": 111834,
+   "path": "data/tx/2026-12-11.json"
+  }
+ ],
+ "missing": [
+  {
+   "date": "2026-11-23",
+   "reason": "來源 zip 截斷損壞（表頭宣告壓縮大小 4,759,640 bytes，實際檔案僅 654,779 bytes），無法解出 TX 資料"
+  }
+ ]
+}
